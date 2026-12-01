@@ -311,7 +311,7 @@ export function createTenantApplication(options = {}) {
       case "maintenance":
         return handleMaintenanceApi(req, res, context, path, method);
       case "logistics":
-        return handleLogisticsApi(req, res, context, path, method);
+        return handleLogisticsApi(req, res, context, url, method);
       case "finance":
         return handleFinanceApi(req, res, context, path, method);
       case "tasks":
@@ -490,7 +490,8 @@ export function createTenantApplication(options = {}) {
     throw apiRouteNotFound();
   }
 
-  function handleLogisticsApi(req, res, context, path, method) {
+  function handleLogisticsApi(req, res, context, url, method) {
+    const path = url.pathname;
     if (path === "/api/logistics/options" && method === "GET") return logisticsOptions(res, context);
     if (path === "/api/logistics/control" && method === "GET") return logisticsControl(res, context);
     if (path === "/api/logistics/carriers" && method === "POST") return logisticsCarrierCreate(req, res, context);
@@ -501,6 +502,11 @@ export function createTenantApplication(options = {}) {
     if (logisticsShipmentMatch && method === "GET") return logisticsShipmentDetail(res, context, Number(logisticsShipmentMatch[1]));
     const logisticsShipmentActionMatch = path.match(/^\/api\/logistics\/shipments\/(\d+)\/action$/);
     if (logisticsShipmentActionMatch && method === "POST") return logisticsShipmentAction(req, res, context, Number(logisticsShipmentActionMatch[1]));
+    const logisticsTrackingPointsMatch = path.match(/^\/api\/logistics\/shipments\/(\d+)\/tracking-points$/);
+    if (logisticsTrackingPointsMatch && method === "POST") return logisticsTrackingPointsCreate(req, res, context, Number(logisticsTrackingPointsMatch[1]));
+    if (logisticsTrackingPointsMatch && method === "GET") return logisticsTrackingPointsList(res, context, Number(logisticsTrackingPointsMatch[1]), url);
+    const logisticsTrackingSummaryMatch = path.match(/^\/api\/logistics\/shipments\/(\d+)\/tracking-summary$/);
+    if (logisticsTrackingSummaryMatch && method === "GET") return logisticsTrackingSummary(res, context, Number(logisticsTrackingSummaryMatch[1]));
     throw apiRouteNotFound();
   }
 
@@ -2052,6 +2058,30 @@ export function createTenantApplication(options = {}) {
     const result = logistics.shipmentAction(db, id, body, context.user.id);
     moduleAudit(req, context, "logistics", "logistics.shipment_" + action, "Acción " + action + " aplicada al embarque", result, body, "logistics_shipment");
     sendJson(res, 200, result);
+  }
+
+  async function logisticsTrackingPointsCreate(req, res, context, id) {
+    requirePermission(context, "logistics.execute");
+    const body = await readJson(req);
+    const payload = Array.isArray(body)
+      ? body
+      : body && typeof body === "object" && Object.hasOwn(body, "points")
+        ? body.points
+        : body;
+    const result = logistics.recordTrackingPoints(db, id, payload, context.user.id);
+    moduleAudit(req, context, "logistics", "logistics.tracking_points_recorded", "Puntos de rastreo registrados", result, { shipmentId: id, inserted: result.inserted }, "logistics_shipment");
+    sendJson(res, 201, result);
+  }
+
+  function logisticsTrackingPointsList(res, context, id, url) {
+    requirePermission(context, "logistics.view");
+    const points = logistics.listTrackingPoints(db, id, url.searchParams.get("limit"));
+    sendJson(res, 200, { shipmentId: id, points });
+  }
+
+  function logisticsTrackingSummary(res, context, id) {
+    requirePermission(context, "logistics.view");
+    sendJson(res, 200, logistics.trackingSummary(db, id));
   }
 
   function financeOptions(res, context) {
