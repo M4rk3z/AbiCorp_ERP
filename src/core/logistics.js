@@ -1,4 +1,5 @@
 import * as sales from "./sales.js";
+import { createOpaqueToken, hashPassword, hashToken, verifyPassword } from "./security.js";
 
 export const TRACKING_STOP_SPEED_KMH = 5;
 export const TRACKING_STOP_MIN_MINUTES = 5;
@@ -7,6 +8,8 @@ export const TRACKING_SOURCES = ["driver_app", "device", "manual"];
 const TRACKING_DEFAULT_LIMIT = 500;
 const TRACKING_MAX_LIMIT = 5000;
 const EARTH_RADIUS_KM = 6371;
+const DRIVER_SESSION_HOURS = 12;
+const DRIVER_MAX_BATCH_POINTS = 100;
 
 export class LogisticsError extends Error {
   constructor(status, message) {
@@ -42,7 +45,11 @@ export function options(db) {
 export function control(db) {
   const shipments = db.prepare(`SELECT s.*, o.folio AS order_folio, o.status AS order_status,
     COALESCE(cu.trade_name, cu.legal_name) AS customer_name, w.code AS warehouse_code, w.name AS warehouse_name,
-    r.folio AS route_folio, r.name AS route_name, ca.name AS carrier_name, d.folio AS delivery_folio,
+    r.folio AS route_folio, r.name AS route_name, r.driver_name AS route_driver_name,
+    r.driver_code AS route_driver_code, r.vehicle_plate AS route_vehicle_plate,
+    r.origin AS route_origin, r.destination AS route_destination, r.estimated_minutes AS route_estimated_minutes,
+    COALESCE(dr.full_name, r.driver_name, '') AS driver_display_name,
+    ca.name AS carrier_name, d.folio AS delivery_folio,
     (SELECT COUNT(*) FROM logistics_shipment_lines sl WHERE sl.shipment_id = s.id) AS line_count,
     COALESCE((SELECT SUM(sl.requested_quantity) FROM logistics_shipment_lines sl WHERE sl.shipment_id = s.id), 0) AS requested_quantity,
     COALESCE((SELECT SUM(sl.picked_quantity) FROM logistics_shipment_lines sl WHERE sl.shipment_id = s.id), 0) AS picked_quantity,
@@ -50,6 +57,7 @@ export function control(db) {
     (SELECT COUNT(*) FROM logistics_evidence e WHERE e.shipment_id = s.id) AS evidence_count
     FROM logistics_shipments s JOIN sales_documents o ON o.id = s.order_id JOIN customers cu ON cu.id = o.customer_id
     JOIN warehouses w ON w.id = s.warehouse_id LEFT JOIN logistics_routes r ON r.id = s.route_id
+    LEFT JOIN logistics_drivers dr ON dr.code = r.driver_code
     LEFT JOIN logistics_carriers ca ON ca.id = s.carrier_id LEFT JOIN sales_documents d ON d.id = s.sales_delivery_id
     ORDER BY s.id DESC`).all();
   const carriers = db.prepare(`SELECT c.*,
@@ -113,11 +121,13 @@ export function createRoute(db, body, userId) {
   const carrierId = optionalId(body.carrierId, "transportista");
   if (carrierId && !db.prepare("SELECT id FROM logistics_carriers WHERE id = ? AND is_active = 1").get(carrierId))
     throw new LogisticsError(400, "El transportista no está disponible.");
+  const driverCode = optionalDriverCode(body.driverCode ?? body.driver_code);
+  const estimatedMinutes = optionalPositiveInteger(body.estimatedMinutes ?? body.estimated_minutes, "El tiempo estimado");
   const result = db.prepare(`INSERT INTO logistics_routes
-    (folio, name, carrier_id, route_date, driver_name, vehicle_plate, origin, destination, notes, created_by)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    (folio, name, carrier_id, route_date, driver_name, vehicle_plate, origin, destination, driver_code, estimated_minutes, notes, created_by)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
     .run(placeholder("RLE"), name, carrierId, routeDate, text(body.driverName, 160), text(body.vehiclePlate, 40),
-      text(body.origin, 240), text(body.destination, 240), text(body.notes, 1000), userId);
+      text(body.origin, 240), text(body.destination, 240), driverCode, estimatedMinutes, text(body.notes, 1000), userId);
   const id = Number(result.lastInsertRowid);
   const folio = autoFolio("RLE-", id);
   db.prepare("UPDATE logistics_routes SET folio = ? WHERE id = ?").run(folio, id);
@@ -315,10 +325,14 @@ export function recordTrackingPoints(db, shipmentId, points, userId) {
   const nowMs = Date.now();
   const normalizedPoints = rawPoints.map((point, index) => validateTrackingPoint(point, index, nowMs));
 
+  return insertTrackingPointsBatch(db, shipment, normalizedPoints, null, userId);
+}
+
+function insertTrackingPointsBatch(db, shipment, normalizedPoints, driverCode = null, userId = null) {
   return transaction(db, () => {
     const insert = db.prepare(`INSERT INTO logistics_tracking_points
-      (shipment_id, route_id, latitude, longitude, speed_kmh, recorded_at, source)
-      VALUES (?, ?, ?, ?, ?, ?, ?)`);
+      (shipment_id, route_id, latitude, longitude, speed_kmh, recorded_at, source, driver_code)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
     const pointIds = [];
     for (const point of normalizedPoints) {
       const result = insert.run(
@@ -329,6 +343,7 @@ export function recordTrackingPoints(db, shipmentId, points, userId) {
         point.speedKmh,
         point.recordedAt,
         point.source,
+        driverCode,
       );
       pointIds.push(Number(result.lastInsertRowid));
     }
@@ -595,4 +610,275 @@ function haversineKm(lat1, lon1, lat2, lon2) {
     Math.sin(dLat / 2) ** 2 +
     Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
   return 2 * EARTH_RADIUS_KM * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function optionalDriverCode(value) {
+  if (value == null || value === "") return null;
+  const code = text(String(value), 60).toUpperCase();
+  if (!code) return null;
+  if (!/^[A-Z0-9_-]+$/.test(code)) {
+    throw new LogisticsError(400, "El código de chofer solo acepta letras, números, guiones y guion bajo.");
+  }
+  return code;
+}
+
+function optionalPositiveInteger(value, label) {
+  if (value == null || value === "") return null;
+  if (!isNumericInput(value)) throw new LogisticsError(400, `${label} debe ser un entero positivo.`);
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 1) throw new LogisticsError(400, `${label} debe ser un entero positivo.`);
+  return parsed;
+}
+
+/**
+ * Registra un chofer externo de la app (no crea usuario ni rol del ERP).
+ */
+export function createDriver(db, body) {
+  const code = optionalDriverCode(body?.code);
+  if (!code) throw new LogisticsError(400, "El código de chofer es obligatorio.");
+  const fullName = requiredText(body?.fullName ?? body?.full_name, 160, "El nombre completo del chofer");
+  const phone = text(body?.phone, 50) || null;
+  const pin = String(body?.pin ?? "").trim();
+  if (!/^\d{4,20}$/.test(pin)) {
+    throw new LogisticsError(400, "El PIN del chofer debe tener al menos 4 dígitos numéricos.");
+  }
+  if (db.prepare("SELECT id FROM logistics_drivers WHERE code = ?").get(code)) {
+    throw new LogisticsError(409, "Ya existe un chofer registrado con ese código.");
+  }
+  const pinHash = hashPassword(pin);
+  const result = db.prepare(`INSERT INTO logistics_drivers (code, full_name, phone, pin_hash)
+    VALUES (?, ?, ?, ?)`).run(code, fullName, phone, pinHash);
+  return {
+    id: Number(result.lastInsertRowid),
+    code,
+    fullName,
+    phone,
+    isActive: 1,
+  };
+}
+
+/**
+ * Lista los choferes externos registrados sin exponer su pin_hash.
+ */
+export function listDrivers(db) {
+  return db.prepare(`SELECT id, code, full_name, phone, is_active, created_at
+    FROM logistics_drivers
+    ORDER BY is_active DESC, full_name ASC, id ASC`).all();
+}
+
+/**
+ * Desactiva un chofer externo y revoca sus sesiones activas de la app.
+ */
+export function deactivateDriver(db, code) {
+  const normalizedCode = optionalDriverCode(code);
+  if (!normalizedCode) throw new LogisticsError(400, "El código de chofer es obligatorio.");
+  const driver = db.prepare("SELECT id, code FROM logistics_drivers WHERE code = ?").get(normalizedCode);
+  if (!driver) throw new LogisticsError(404, "Chofer no encontrado.");
+  return transaction(db, () => {
+    db.prepare("UPDATE logistics_drivers SET is_active = 0 WHERE id = ?").run(driver.id);
+    db.prepare("DELETE FROM logistics_driver_sessions WHERE driver_code = ?").run(driver.code);
+    return { id: driver.id, code: driver.code, isActive: 0 };
+  });
+}
+
+/**
+ * Autentica un chofer externo con código y PIN y emite un token opaco por 12 horas.
+ */
+export function driverLogin(db, body) {
+  const code = text(String(body?.code ?? ""), 60).toUpperCase();
+  const pin = String(body?.pin ?? "").trim();
+  if (!code || !pin) {
+    throw new LogisticsError(401, "Credenciales de chofer inválidas.");
+  }
+  const driver = db.prepare("SELECT id, code, full_name, pin_hash, is_active FROM logistics_drivers WHERE code = ?").get(code);
+  if (!driver || driver.is_active !== 1 || !verifyPassword(pin, driver.pin_hash)) {
+    throw new LogisticsError(401, "Credenciales de chofer inválidas.");
+  }
+  const token = createOpaqueToken();
+  const tokenHash = hashToken(token);
+  const expiresAt = new Date(Date.now() + DRIVER_SESSION_HOURS * 3_600_000).toISOString();
+  db.prepare("DELETE FROM logistics_driver_sessions WHERE expires_at <= ?").run(new Date().toISOString());
+  db.prepare("INSERT INTO logistics_driver_sessions (driver_code, token_hash, expires_at) VALUES (?, ?, ?)")
+    .run(driver.code, tokenHash, expiresAt);
+  return {
+    token,
+    driverCode: driver.code,
+    fullName: driver.full_name,
+    expiresAt,
+  };
+}
+
+/**
+ * Valida el token Bearer de un chofer externo activo.
+ */
+export function authenticateDriver(db, token) {
+  if (typeof token !== "string" || !token.trim()) {
+    throw new LogisticsError(401, "Token de chofer requerido.");
+  }
+  const tokenHash = hashToken(token.trim());
+  const session = db.prepare(`SELECT s.driver_code, s.expires_at, d.full_name, d.is_active
+    FROM logistics_driver_sessions s
+    JOIN logistics_drivers d ON d.code = s.driver_code
+    WHERE s.token_hash = ?`).get(tokenHash);
+  if (!session || session.is_active !== 1 || new Date(session.expires_at).getTime() <= Date.now()) {
+    throw new LogisticsError(401, "Sesión de chofer inválida o vencida.");
+  }
+  return {
+    driverCode: session.driver_code,
+    fullName: session.full_name,
+    expiresAt: session.expires_at,
+  };
+}
+
+/**
+ * Lista los embarques in_transit asignados al chofer de la app por medio de la ruta.
+ */
+export function listDriverShipments(db, driverCode) {
+  const normalizedCode = optionalDriverCode(driverCode);
+  if (!normalizedCode) return [];
+  const rows = db.prepare(`SELECT s.id, s.folio, s.status, s.scheduled_date, s.shipping_address,
+    s.receiver_name, s.package_count, s.total_weight, s.dispatched_at,
+    COALESCE(c.trade_name, c.legal_name) AS customer_name,
+    r.id AS route_id, r.folio AS route_folio, r.name AS route_name, r.route_date,
+    r.origin, r.destination, r.driver_code AS route_driver_code,
+    COALESCE(dr.full_name, r.driver_name, '') AS driver_display_name,
+    r.vehicle_plate, r.estimated_minutes
+    FROM logistics_shipments s
+    JOIN logistics_routes r ON r.id = s.route_id
+    JOIN sales_documents o ON o.id = s.order_id
+    JOIN customers c ON c.id = o.customer_id
+    LEFT JOIN logistics_drivers dr ON dr.code = r.driver_code
+    WHERE s.status = 'in_transit' AND r.driver_code = ?
+    ORDER BY s.scheduled_date ASC, s.id DESC`).all(normalizedCode);
+
+  if (!rows.length) return [];
+  const linesByShipment = loadShipmentLinesMap(db, rows.map((row) => row.id));
+  return rows.map((row) => formatDriverShipment(row, linesByShipment.get(row.id) ?? []));
+}
+
+/**
+ * Devuelve el detalle de un embarque in_transit asignado al chofer y su resumen de rastreo.
+ */
+export function driverShipmentDetail(db, driverCode, shipmentId) {
+  const id = positiveId(shipmentId, "embarque");
+  const normalizedCode = optionalDriverCode(driverCode);
+  const row = db.prepare(`SELECT s.id, s.folio, s.status, s.scheduled_date, s.shipping_address,
+    s.receiver_name, s.package_count, s.total_weight, s.dispatched_at,
+    COALESCE(c.trade_name, c.legal_name) AS customer_name,
+    r.id AS route_id, r.folio AS route_folio, r.name AS route_name, r.route_date,
+    r.origin, r.destination, r.driver_code AS route_driver_code,
+    COALESCE(dr.full_name, r.driver_name, '') AS driver_display_name,
+    r.vehicle_plate, r.estimated_minutes
+    FROM logistics_shipments s
+    LEFT JOIN logistics_routes r ON r.id = s.route_id
+    JOIN sales_documents o ON o.id = s.order_id
+    JOIN customers c ON c.id = o.customer_id
+    LEFT JOIN logistics_drivers dr ON dr.code = r.driver_code
+    WHERE s.id = ?`).get(id);
+
+  if (!row || row.status !== "in_transit" || !row.route_driver_code || row.route_driver_code.toUpperCase() !== normalizedCode) {
+    throw new LogisticsError(403, "No tienes acceso a este embarque.");
+  }
+
+  const linesByShipment = loadShipmentLinesMap(db, [id]);
+  return {
+    shipment: formatDriverShipment(row, linesByShipment.get(id) ?? []),
+    trackingSummary: trackingSummary(db, id),
+  };
+}
+
+/**
+ * Registra hasta 100 puntos GPS enviados por la app del chofer para su embarque in_transit.
+ */
+export function recordDriverTrackingPoints(db, driverCode, body) {
+  const normalizedCode = optionalDriverCode(driverCode);
+  const shipmentId = positiveId(body?.shipmentId, "embarque");
+  const shipment = db.prepare(`SELECT s.id, s.folio, s.status, s.route_id, r.driver_code AS route_driver_code
+    FROM logistics_shipments s
+    LEFT JOIN logistics_routes r ON r.id = s.route_id
+    WHERE s.id = ?`).get(shipmentId);
+
+  if (!shipment) throw new LogisticsError(404, "Embarque no encontrado.");
+  if (!shipment.route_driver_code || shipment.route_driver_code.toUpperCase() !== normalizedCode) {
+    throw new LogisticsError(403, "El embarque no está asignado a este chofer.");
+  }
+  requireStatus(shipment, ["in_transit"], "registrar puntos de rastreo");
+
+  const rawPoints = Array.isArray(body?.points) ? body.points : null;
+  if (!rawPoints || !rawPoints.length) {
+    throw new LogisticsError(400, "Debes enviar al menos un punto de rastreo.");
+  }
+  if (rawPoints.length > DRIVER_MAX_BATCH_POINTS) {
+    throw new LogisticsError(400, `Máximo ${DRIVER_MAX_BATCH_POINTS} puntos por envío.`);
+  }
+
+  const nowMs = Date.now();
+  const normalizedPoints = rawPoints.map((point, index) => {
+    const pointObject = point && typeof point === "object" && !Array.isArray(point) ? { ...point, source: "driver_app" } : point;
+    return validateTrackingPoint(pointObject, index, nowMs);
+  });
+
+  return insertTrackingPointsBatch(db, shipment, normalizedPoints, normalizedCode, null);
+}
+
+function loadShipmentLinesMap(db, shipmentIds) {
+  const placeholders = shipmentIds.map(() => "?").join(", ");
+  const lines = db.prepare(`SELECT l.id, l.shipment_id, l.item_id, i.sku, i.name AS item_name,
+    u.symbol AS unit_symbol, COALESCE(NULLIF(l.packed_quantity, 0), l.requested_quantity) AS quantity
+    FROM logistics_shipment_lines l
+    JOIN items i ON i.id = l.item_id
+    LEFT JOIN units_of_measure u ON u.id = i.unit_id
+    WHERE l.shipment_id IN (${placeholders})
+    ORDER BY l.id ASC`).all(...shipmentIds);
+  const map = new Map();
+  for (const line of lines) {
+    if (!map.has(line.shipment_id)) map.set(line.shipment_id, []);
+    map.get(line.shipment_id).push({
+      id: line.id,
+      itemId: line.item_id,
+      sku: line.sku,
+      itemName: line.item_name,
+      unitSymbol: line.unit_symbol || "",
+      quantity: line.quantity,
+    });
+  }
+  return map;
+}
+
+function formatDriverShipment(row, lines) {
+  return {
+    id: row.id,
+    folio: row.folio,
+    status: row.status,
+    scheduled_date: row.scheduled_date,
+    shipping_address: row.shipping_address,
+    receiver_name: row.receiver_name,
+    package_count: row.package_count,
+    total_weight: row.total_weight,
+    dispatched_at: row.dispatched_at,
+    customer_name: row.customer_name,
+    route_id: row.route_id,
+    route_folio: row.route_folio,
+    route_name: row.route_name,
+    route_date: row.route_date,
+    origin: row.origin,
+    destination: row.destination,
+    driver_code: row.route_driver_code,
+    driver_name: row.driver_display_name,
+    vehicle_plate: row.vehicle_plate,
+    estimated_minutes: row.estimated_minutes,
+    route: {
+      id: row.route_id,
+      folio: row.route_folio,
+      name: row.route_name,
+      route_date: row.route_date,
+      origin: row.origin,
+      destination: row.destination,
+      driver_code: row.route_driver_code,
+      driver_name: row.driver_display_name,
+      vehicle_plate: row.vehicle_plate,
+      estimated_minutes: row.estimated_minutes,
+    },
+    lines,
+  };
 }
