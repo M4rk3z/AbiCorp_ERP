@@ -247,6 +247,7 @@ export function createTenantApplication(options = {}) {
     setSecurityHeaders(res);
     setLocalDevelopmentCors(req, res);
     const url = new URL(req.url, "http://local.erp");
+    setDriverAppCors(req, res, url.pathname);
     try {
       if (url.pathname.startsWith("/api/")) {
         if (Date.now() - lastCleanup > 10 * 60 * 1000) {
@@ -289,6 +290,10 @@ export function createTenantApplication(options = {}) {
     if (path === "/api/portal/login" && method === "POST") return portalLogin(req, res);
     if (path === "/api/portal/pin" && method === "POST") return portalChangePin(req, res);
     if (path.startsWith("/api/portal/")) return handlePortalApi(req, res, path, method);
+    if (path === "/api/logistics/driver-login" && method === "POST") return logisticsDriverLogin(req, res);
+    if (path === "/api/logistics/driver" || path.startsWith("/api/logistics/driver/")) {
+      return handleLogisticsDriverApi(req, res, path, method);
+    }
 
     const context = authenticate(req);
     if (!context) throw new HttpError(401, "Debes iniciar sesión.");
@@ -311,7 +316,7 @@ export function createTenantApplication(options = {}) {
       case "maintenance":
         return handleMaintenanceApi(req, res, context, path, method);
       case "logistics":
-        return handleLogisticsApi(req, res, context, path, method);
+        return handleLogisticsApi(req, res, context, url, method);
       case "finance":
         return handleFinanceApi(req, res, context, path, method);
       case "tasks":
@@ -490,7 +495,8 @@ export function createTenantApplication(options = {}) {
     throw apiRouteNotFound();
   }
 
-  function handleLogisticsApi(req, res, context, path, method) {
+  function handleLogisticsApi(req, res, context, url, method) {
+    const path = url.pathname;
     if (path === "/api/logistics/options" && method === "GET") return logisticsOptions(res, context);
     if (path === "/api/logistics/control" && method === "GET") return logisticsControl(res, context);
     if (path === "/api/logistics/carriers" && method === "POST") return logisticsCarrierCreate(req, res, context);
@@ -501,6 +507,17 @@ export function createTenantApplication(options = {}) {
     if (logisticsShipmentMatch && method === "GET") return logisticsShipmentDetail(res, context, Number(logisticsShipmentMatch[1]));
     const logisticsShipmentActionMatch = path.match(/^\/api\/logistics\/shipments\/(\d+)\/action$/);
     if (logisticsShipmentActionMatch && method === "POST") return logisticsShipmentAction(req, res, context, Number(logisticsShipmentActionMatch[1]));
+    const logisticsTrackingPointsMatch = path.match(/^\/api\/logistics\/shipments\/(\d+)\/tracking-points$/);
+    if (logisticsTrackingPointsMatch && method === "POST") return logisticsTrackingPointsCreate(req, res, context, Number(logisticsTrackingPointsMatch[1]));
+    if (logisticsTrackingPointsMatch && method === "GET") return logisticsTrackingPointsList(res, context, Number(logisticsTrackingPointsMatch[1]), url);
+    const logisticsTrackingSummaryMatch = path.match(/^\/api\/logistics\/shipments\/(\d+)\/tracking-summary$/);
+    if (logisticsTrackingSummaryMatch && method === "GET") return logisticsTrackingSummary(res, context, Number(logisticsTrackingSummaryMatch[1]));
+    if (path === "/api/logistics/drivers" && method === "GET") return logisticsDriversList(res, context);
+    if (path === "/api/logistics/drivers" && method === "POST") return logisticsDriverCreate(req, res, context);
+    const logisticsDriverDeactivateMatch = path.match(/^\/api\/logistics\/drivers\/([^/]+)\/deactivate$/);
+    if (logisticsDriverDeactivateMatch && method === "POST") {
+      return logisticsDriverDeactivate(req, res, context, decodeURIComponent(logisticsDriverDeactivateMatch[1]));
+    }
     throw apiRouteNotFound();
   }
 
@@ -2054,6 +2071,74 @@ export function createTenantApplication(options = {}) {
     sendJson(res, 200, result);
   }
 
+  async function logisticsTrackingPointsCreate(req, res, context, id) {
+    requirePermission(context, "logistics.execute");
+    const body = await readJson(req);
+    const payload = Array.isArray(body)
+      ? body
+      : body && typeof body === "object" && Object.hasOwn(body, "points")
+        ? body.points
+        : body;
+    const result = logistics.recordTrackingPoints(db, id, payload, context.user.id);
+    moduleAudit(req, context, "logistics", "logistics.tracking_points_recorded", "Puntos de rastreo registrados", result, { shipmentId: id, inserted: result.inserted }, "logistics_shipment");
+    sendJson(res, 201, result);
+  }
+
+  function logisticsTrackingPointsList(res, context, id, url) {
+    requirePermission(context, "logistics.view");
+    const points = logistics.listTrackingPoints(db, id, url.searchParams.get("limit"));
+    sendJson(res, 200, { shipmentId: id, points });
+  }
+
+  function logisticsTrackingSummary(res, context, id) {
+    requirePermission(context, "logistics.view");
+    sendJson(res, 200, logistics.trackingSummary(db, id));
+  }
+
+  function logisticsDriversList(res, context) {
+    requirePermission(context, "logistics.view");
+    sendJson(res, 200, { drivers: logistics.listDrivers(db) });
+  }
+
+  async function logisticsDriverCreate(req, res, context) {
+    requirePermission(context, "logistics.manage");
+    const body = await readJson(req);
+    const result = logistics.createDriver(db, body);
+    moduleAudit(req, context, "logistics", "logistics.driver_created", "Chofer externo registrado", { id: result.id, folio: result.code }, { code: result.code, fullName: result.fullName }, "logistics_driver");
+    sendJson(res, 201, result);
+  }
+
+  function logisticsDriverDeactivate(req, res, context, code) {
+    requirePermission(context, "logistics.manage");
+    const result = logistics.deactivateDriver(db, code);
+    moduleAudit(req, context, "logistics", "logistics.driver_deactivated", "Chofer externo desactivado", { id: result.id, folio: result.code }, { code: result.code }, "logistics_driver");
+    sendJson(res, 200, result);
+  }
+
+  async function logisticsDriverLogin(req, res) {
+    const body = await readJson(req);
+    const result = logistics.driverLogin(db, body);
+    sendJson(res, 200, result);
+  }
+
+  async function handleLogisticsDriverApi(req, res, path, method) {
+    const authHeader = String(req.headers.authorization ?? "");
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    const driver = logistics.authenticateDriver(db, bearerMatch ? bearerMatch[1] : "");
+    if (path === "/api/logistics/driver/shipments" && method === "GET") {
+      return sendJson(res, 200, { driver, shipments: logistics.listDriverShipments(db, driver.driverCode) });
+    }
+    const driverShipmentMatch = path.match(/^\/api\/logistics\/driver\/shipments\/(\d+)$/);
+    if (driverShipmentMatch && method === "GET") {
+      return sendJson(res, 200, logistics.driverShipmentDetail(db, driver.driverCode, Number(driverShipmentMatch[1])));
+    }
+    if (path === "/api/logistics/driver/tracking-points" && method === "POST") {
+      const body = await readJson(req);
+      return sendJson(res, 201, logistics.recordDriverTrackingPoints(db, driver.driverCode, body));
+    }
+    throw apiRouteNotFound();
+  }
+
   function financeOptions(res, context) {
     requirePermission(context, "finance.view");
     sendJson(res, 200, finance.options(db));
@@ -3540,6 +3625,16 @@ function setLocalDevelopmentCors(req, res) {
   res.setHeader("Access-Control-Allow-Credentials", "true");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token, X-Company-Slug");
+  res.setHeader("Vary", "Origin");
+}
+
+function setDriverAppCors(req, res, path) {
+  if (path !== "/api/logistics/driver-login" && path !== "/api/logistics/driver" && !path.startsWith("/api/logistics/driver/")) return;
+  const origin = String(req.headers.origin ?? "");
+  if (!/^(https?|capacitor|ionic):\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin)) return;
+  res.setHeader("Access-Control-Allow-Origin", origin);
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
   res.setHeader("Vary", "Origin");
 }
 
