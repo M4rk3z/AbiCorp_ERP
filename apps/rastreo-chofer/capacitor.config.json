@@ -1,0 +1,13 @@
+{
+  "appId": "com.abicorp.rastreo.chofer",
+  "appName": "Abicorp Rastreo",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "https"
+  },
+  "plugins": {
+    "CapacitorHttp": {
+      "enabled": true
+    }
+  }
+}
