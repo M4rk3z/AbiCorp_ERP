@@ -1,0 +1,19 @@
+{
+  "name": "abicorp-rastreo-chofer",
+  "version": "1.0.0",
+  "private": true,
+  "description": "App Android para choferes externos de Abicorp ERP",
+  "scripts": {
+    "sync": "npx cap sync android",
+    "android:debug": "cd android && gradlew.bat assembleDebug"
+  },
+  "dependencies": {
+    "@capacitor-community/background-geolocation": "^1.3.2",
+    "@capacitor/android": "^6.2.4",
+    "@capacitor/core": "^6.2.4",
+    "@capacitor/geolocation": "^6.1.1"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.2.4"
+  }
+}
