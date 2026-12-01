@@ -2470,6 +2470,24 @@ export const migrations = [
       "UPDATE hr_document_types SET allows_expiry_date = 1 WHERE code IN ('OFFICIAL_ID', 'MEDICAL', 'OTHER')",
     ],
   },
+  {
+    version: 42,
+    name: "logistics_tracking_points",
+    statements: [
+      `CREATE TABLE IF NOT EXISTS logistics_tracking_points (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        shipment_id INTEGER NOT NULL REFERENCES logistics_shipments(id) ON DELETE CASCADE,
+        route_id INTEGER REFERENCES logistics_routes(id) ON DELETE RESTRICT,
+        latitude REAL NOT NULL CHECK (latitude BETWEEN -90 AND 90),
+        longitude REAL NOT NULL CHECK (longitude BETWEEN -180 AND 180),
+        speed_kmh REAL CHECK (speed_kmh IS NULL OR speed_kmh >= 0),
+        recorded_at TEXT NOT NULL,
+        source TEXT NOT NULL CHECK (source IN ('driver_app', 'device', 'manual')),
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )`,
+      "CREATE INDEX IF NOT EXISTS idx_logistics_tracking_points_shipment ON logistics_tracking_points(shipment_id, recorded_at)",
+    ],
+  },
 ];
 
 export const baseRoles = [

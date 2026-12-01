@@ -1,5 +1,13 @@
 import * as sales from "./sales.js";
 
+export const TRACKING_STOP_SPEED_KMH = 5;
+export const TRACKING_STOP_MIN_MINUTES = 5;
+export const TRACKING_MAX_SPEED_KMH = 200;
+export const TRACKING_SOURCES = ["driver_app", "device", "manual"];
+const TRACKING_DEFAULT_LIMIT = 500;
+const TRACKING_MAX_LIMIT = 5000;
+const EARTH_RADIUS_KM = 6371;
+
 export class LogisticsError extends Error {
   constructor(status, message) {
     super(message);
@@ -285,3 +293,306 @@ function placeholder(kind) { return `AUTO-${kind}-${Date.now()}-${Math.random().
 function autoFolio(prefix, id, padding = 6) { return `${prefix}${String(id).padStart(padding, "0")}`; }
 function today() { return new Date().toISOString().slice(0, 10); }
 function round(value) { return Math.round((Number(value) + Number.EPSILON) * 1e6) / 1e6; }
+
+/**
+ * Valida y registra uno o varios puntos GPS para un embarque en tránsito en una sola transacción.
+ */
+export function recordTrackingPoints(db, shipmentId, points, userId) {
+  const id = positiveId(shipmentId, "embarque");
+  const shipment = db.prepare("SELECT id, folio, status, route_id FROM logistics_shipments WHERE id = ?").get(id);
+  if (!shipment) throw new LogisticsError(404, "Embarque no encontrado.");
+  requireStatus(shipment, ["in_transit"], "registrar puntos de rastreo");
+
+  const rawPoints = Array.isArray(points)
+    ? points
+    : points && typeof points === "object"
+      ? [points]
+      : null;
+  if (!rawPoints || !rawPoints.length) {
+    throw new LogisticsError(400, "Debes enviar al menos un punto de rastreo.");
+  }
+
+  const nowMs = Date.now();
+  const normalizedPoints = rawPoints.map((point, index) => validateTrackingPoint(point, index, nowMs));
+
+  return transaction(db, () => {
+    const insert = db.prepare(`INSERT INTO logistics_tracking_points
+      (shipment_id, route_id, latitude, longitude, speed_kmh, recorded_at, source)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`);
+    const pointIds = [];
+    for (const point of normalizedPoints) {
+      const result = insert.run(
+        shipment.id,
+        shipment.route_id ?? null,
+        point.latitude,
+        point.longitude,
+        point.speedKmh,
+        point.recordedAt,
+        point.source,
+      );
+      pointIds.push(Number(result.lastInsertRowid));
+    }
+    return {
+      id: shipment.id,
+      shipmentId: shipment.id,
+      folio: shipment.folio,
+      inserted: pointIds.length,
+      pointIds,
+      recordedBy: userId ?? null,
+    };
+  });
+}
+
+/**
+ * Lista los puntos de rastreo de un embarque ordenados cronológicamente por recorded_at.
+ */
+export function listTrackingPoints(db, shipmentId, limit) {
+  const id = positiveId(shipmentId, "embarque");
+  if (!db.prepare("SELECT id FROM logistics_shipments WHERE id = ?").get(id)) {
+    throw new LogisticsError(404, "Embarque no encontrado.");
+  }
+  const resolvedLimit = trackingLimit(limit);
+  return db.prepare(`SELECT id, shipment_id, route_id, latitude, longitude, speed_kmh, recorded_at, source, created_at
+    FROM logistics_tracking_points
+    WHERE shipment_id = ?
+    ORDER BY recorded_at ASC, id ASC
+    LIMIT ?`).all(id, resolvedLimit);
+}
+
+/**
+ * Calcula las métricas de rastreo (última posición, km, velocidad punta, promedio en movimiento y paradas) desde los puntos guardados.
+ */
+export function trackingSummary(db, shipmentId) {
+  const id = positiveId(shipmentId, "embarque");
+  const shipment = db.prepare("SELECT id, folio, status, route_id, dispatched_at, delivered_at FROM logistics_shipments WHERE id = ?").get(id);
+  if (!shipment) throw new LogisticsError(404, "Embarque no encontrado.");
+
+  const points = db.prepare(`SELECT id, shipment_id, route_id, latitude, longitude, speed_kmh, recorded_at, source, created_at
+    FROM logistics_tracking_points
+    WHERE shipment_id = ?
+    ORDER BY recorded_at ASC, id ASC`).all(id);
+
+  if (!points.length) {
+    return emptyTrackingSummary(shipment);
+  }
+
+  const last = points[points.length - 1];
+  const lastPosition = {
+    id: last.id,
+    latitude: last.latitude,
+    longitude: last.longitude,
+    speedKmh: last.speed_kmh,
+    recordedAt: last.recorded_at,
+    source: last.source,
+  };
+
+  let totalKm = 0;
+  let maxSpeedKmh = points[0].speed_kmh != null ? Number(points[0].speed_kmh) : 0;
+  const stops = [];
+  let currentStop = null;
+
+  for (let i = 1; i < points.length; i += 1) {
+    const prev = points[i - 1];
+    const curr = points[i];
+    const prevMs = new Date(prev.recorded_at).getTime();
+    const currMs = new Date(curr.recorded_at).getTime();
+    const dtMs = Math.max(0, currMs - prevMs);
+    const dtHours = dtMs / 3_600_000;
+    const segmentKm = haversineKm(prev.latitude, prev.longitude, curr.latitude, curr.longitude);
+    totalKm += segmentKm;
+
+    const derivedSpeedKmh = dtHours > 0 ? segmentKm / dtHours : 0;
+    const segmentSpeedKmh = curr.speed_kmh != null ? Number(curr.speed_kmh) : derivedSpeedKmh;
+    if (segmentSpeedKmh > maxSpeedKmh) maxSpeedKmh = segmentSpeedKmh;
+
+    if (isLowSpeedSegment(prev, curr, derivedSpeedKmh)) {
+      if (!currentStop) {
+        currentStop = {
+          startedAt: prev.recorded_at,
+          endedAt: curr.recorded_at,
+          startMs: prevMs,
+          endMs: currMs,
+          latitude: prev.latitude,
+          longitude: prev.longitude,
+          pointCount: 2,
+        };
+      } else {
+        currentStop.endedAt = curr.recorded_at;
+        currentStop.endMs = currMs;
+        currentStop.pointCount += 1;
+      }
+    } else if (currentStop) {
+      pushStopIfQualified(stops, currentStop);
+      currentStop = null;
+    }
+  }
+  if (currentStop) pushStopIfQualified(stops, currentStop);
+
+  const firstMs = new Date(points[0].recorded_at).getTime();
+  const lastMs = new Date(last.recorded_at).getTime();
+  const totalMs = Math.max(0, lastMs - firstMs);
+  const stoppedMs = stops.reduce((sum, stop) => sum + (stop._durationMs || 0), 0);
+  const movingMs = Math.max(0, totalMs - stoppedMs);
+  const avgMovingSpeedKmh = movingMs > 0 ? totalKm / (movingMs / 3_600_000) : 0;
+
+  return {
+    shipmentId: shipment.id,
+    folio: shipment.folio,
+    status: shipment.status,
+    pointCount: points.length,
+    lastPosition,
+    totalKm: round(totalKm),
+    maxSpeedKmh: round(maxSpeedKmh),
+    avgMovingSpeedKmh: round(avgMovingSpeedKmh),
+    movingMinutes: round(movingMs / 60_000),
+    stoppedMinutes: round(stoppedMs / 60_000),
+    totalMinutes: round(totalMs / 60_000),
+    stopCount: stops.length,
+    stops: stops.map(({ _durationMs, ...publicStop }) => publicStop),
+    thresholds: {
+      stopSpeedKmh: TRACKING_STOP_SPEED_KMH,
+      stopMinMinutes: TRACKING_STOP_MIN_MINUTES,
+    },
+  };
+}
+
+function emptyTrackingSummary(shipment) {
+  return {
+    shipmentId: shipment.id,
+    folio: shipment.folio,
+    status: shipment.status,
+    pointCount: 0,
+    lastPosition: null,
+    totalKm: 0,
+    maxSpeedKmh: 0,
+    avgMovingSpeedKmh: 0,
+    movingMinutes: 0,
+    stoppedMinutes: 0,
+    totalMinutes: 0,
+    stopCount: 0,
+    stops: [],
+    thresholds: {
+      stopSpeedKmh: TRACKING_STOP_SPEED_KMH,
+      stopMinMinutes: TRACKING_STOP_MIN_MINUTES,
+    },
+  };
+}
+
+function validateTrackingPoint(point, index, nowMs) {
+  const positionLabel = `punto #${index + 1}`;
+  if (!point || typeof point !== "object" || Array.isArray(point)) {
+    throw new LogisticsError(400, `El ${positionLabel} debe ser un objeto válido.`);
+  }
+
+  const rawLat = Object.hasOwn(point, "latitude") ? point.latitude : point.lat;
+  const rawLon = Object.hasOwn(point, "longitude")
+    ? point.longitude
+    : Object.hasOwn(point, "lon")
+      ? point.lon
+      : point.lng;
+
+  const latitude = parseCoordinate(rawLat, -90, 90, `La latitud del ${positionLabel}`);
+  const longitude = parseCoordinate(rawLon, -180, 180, `La longitud del ${positionLabel}`);
+
+  const rawSpeed = Object.hasOwn(point, "speed_kmh") ? point.speed_kmh : point.speedKmh;
+  const speedKmh = parseOptionalSpeed(rawSpeed, positionLabel);
+
+  const rawRecordedAt = Object.hasOwn(point, "recorded_at") ? point.recorded_at : point.recordedAt;
+  const recordedAt = parseRecordedAt(rawRecordedAt, positionLabel, nowMs);
+
+  const source = String(point.source || "");
+  if (!TRACKING_SOURCES.includes(source)) {
+    throw new LogisticsError(400, `El origen del ${positionLabel} debe ser driver_app, device o manual.`);
+  }
+
+  return { latitude, longitude, speedKmh, recordedAt, source };
+}
+
+function parseCoordinate(rawValue, min, max, label) {
+  if (!isNumericInput(rawValue)) throw new LogisticsError(400, `${label} es obligatoria.`);
+  const number = Number(rawValue);
+  if (!Number.isFinite(number) || number < min || number > max) {
+    throw new LogisticsError(400, `${label} debe estar entre ${min} y ${max}.`);
+  }
+  return number;
+}
+
+function parseOptionalSpeed(rawValue, positionLabel) {
+  if (rawValue == null || rawValue === "") return null;
+  if (!isNumericInput(rawValue)) {
+    throw new LogisticsError(400, `La velocidad del ${positionLabel} no es válida.`);
+  }
+  const speed = Number(rawValue);
+  if (!Number.isFinite(speed) || speed < 0) {
+    throw new LogisticsError(400, `La velocidad del ${positionLabel} no puede ser negativa.`);
+  }
+  if (speed > TRACKING_MAX_SPEED_KMH) {
+    throw new LogisticsError(400, `La velocidad del ${positionLabel} no puede superar ${TRACKING_MAX_SPEED_KMH} km/h.`);
+  }
+  return round(speed);
+}
+
+function parseRecordedAt(rawValue, positionLabel, nowMs) {
+  if (typeof rawValue !== "string" || !rawValue.trim()) {
+    throw new LogisticsError(400, `La fecha y hora de registro del ${positionLabel} es obligatoria.`);
+  }
+  const parsed = new Date(rawValue);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new LogisticsError(400, `La fecha y hora de registro del ${positionLabel} no es válida.`);
+  }
+  if (parsed.getTime() > nowMs) {
+    throw new LogisticsError(400, `La fecha y hora de registro del ${positionLabel} no puede estar en el futuro.`);
+  }
+  return parsed.toISOString();
+}
+
+function isNumericInput(value) {
+  return typeof value === "number" || (typeof value === "string" && value.trim() !== "");
+}
+
+function trackingLimit(limit) {
+  if (limit == null || limit === "") return TRACKING_DEFAULT_LIMIT;
+  if (!isNumericInput(limit)) {
+    throw new LogisticsError(400, `El límite de puntos debe ser un entero entre 1 y ${TRACKING_MAX_LIMIT}.`);
+  }
+  const parsed = Number(limit);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > TRACKING_MAX_LIMIT) {
+    throw new LogisticsError(400, `El límite de puntos debe ser un entero entre 1 y ${TRACKING_MAX_LIMIT}.`);
+  }
+  return parsed;
+}
+
+function isLowSpeedSegment(prev, curr, derivedSpeedKmh) {
+  if (prev.speed_kmh != null && curr.speed_kmh != null) {
+    return Number(prev.speed_kmh) < TRACKING_STOP_SPEED_KMH && Number(curr.speed_kmh) < TRACKING_STOP_SPEED_KMH;
+  }
+  if (prev.speed_kmh == null && curr.speed_kmh == null) {
+    return derivedSpeedKmh < TRACKING_STOP_SPEED_KMH;
+  }
+  const knownSpeed = Number(prev.speed_kmh ?? curr.speed_kmh);
+  return knownSpeed < TRACKING_STOP_SPEED_KMH && derivedSpeedKmh < TRACKING_STOP_SPEED_KMH;
+}
+
+function pushStopIfQualified(stops, stop) {
+  const durationMs = Math.max(0, stop.endMs - stop.startMs);
+  if (durationMs < TRACKING_STOP_MIN_MINUTES * 60_000) return;
+  stops.push({
+    startedAt: stop.startedAt,
+    endedAt: stop.endedAt,
+    durationMinutes: round(durationMs / 60_000),
+    latitude: stop.latitude,
+    longitude: stop.longitude,
+    pointCount: stop.pointCount,
+    _durationMs: durationMs,
+  });
+}
+
+function haversineKm(lat1, lon1, lat2, lon2) {
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 2 * EARTH_RADIUS_KM * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
