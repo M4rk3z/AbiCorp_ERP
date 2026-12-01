@@ -26,6 +26,10 @@ const state = {
   maintenanceOptions: null,
   logisticsOptions: null,
   logisticsHubSection: "logistics_preparation",
+  logisticsTrackingPaused: false,
+  logisticsTrackingTimer: null,
+  logisticsTrackingSummaries: {},
+  logisticsTrackingUpdatedAt: null,
   financeOptions: null,
   financeHubSection: "finance_receivables",
   tasksOptions: null,
@@ -116,7 +120,7 @@ const salesViews = new Set(["sales_control"]);
 const productionViews = new Set(["production_control"]);
 const qualityViews = new Set(["quality_control"]);
 const maintenanceViews = new Set(["maintenance_control", "maintenance_equipment", "maintenance_plans", "maintenance_requests", "maintenance_orders", "maintenance_parts", "maintenance_downtimes", "maintenance_history"]);
-const logisticsViews = new Set(["logistics_control", "logistics_preparation", "logistics_picking", "logistics_packing", "logistics_routes", "logistics_carriers", "logistics_evidence", "logistics_confirmation"]);
+const logisticsViews = new Set(["logistics_control", "logistics_preparation", "logistics_picking", "logistics_packing", "logistics_routes", "logistics_carriers", "logistics_evidence", "logistics_confirmation", "logistics_tracking"]);
 const financeViews = new Set(["finance_control", "finance_receivables", "finance_payables", "finance_payments", "finance_collections", "finance_cost_centers", "finance_budgets", "finance_reconciliations"]);
 const tasksViews = new Set(["tasks_assigned", "tasks_flows", "tasks_comments", "tasks_rejections", "tasks_reassignments", "tasks_deadlines", "tasks_history"]);
 const purchasesViews = new Set(["purchases_control", "purchases_requests", "purchases_comparisons", "purchases_orders", "purchases_receipts", "purchases_returns", "purchases_invoices"]);
@@ -547,6 +551,7 @@ async function logout() {
   });
   if (!confirmed) return;
   try { await api("/api/auth/logout", { method: "POST" }); } catch {}
+  clearLogisticsTrackingTimer();
   state.user = null;
   state.csrfToken = "";
   showLogin();
@@ -559,6 +564,7 @@ async function navigate(view) {
     notifications: "notifications.view", audit: "audit.view", settings: "settings.view",
   }[view]);
   if (!permission || !hasPermission(permission)) return;
+  clearLogisticsTrackingTimer();
   state.currentView = view;
   $$(".nav-item").forEach((item) => item.classList.toggle("active", item.dataset.view === view));
   openNavGroupForView(view);
@@ -596,6 +602,7 @@ async function navigate(view) {
     logistics_packing: ["Packing", "LOGÍSTICA / PACKING"], logistics_routes: ["Rutas de entrega", "LOGÍSTICA / RUTAS"],
     logistics_carriers: ["Transportistas", "LOGÍSTICA / TRANSPORTISTAS"], logistics_evidence: ["Evidencias", "LOGÍSTICA / EVIDENCIAS"],
     logistics_confirmation: ["Confirmación de entrega", "LOGÍSTICA / CONFIRMACIÓN"],
+    logistics_tracking: ["Rastreo en vivo", "LOGÍSTICA / RASTREO EN VIVO"],
     finance_control: ["Mis finanzas", "FINANZAS / CONTROL VISUAL"],
     finance_receivables: ["Cuentas por cobrar", "FINANZAS / CUENTAS POR COBRAR"], finance_payables: ["Cuentas por pagar", "FINANZAS / CUENTAS POR PAGAR"],
     finance_payments: ["Pagos", "FINANZAS / PAGOS"], finance_collections: ["Cobros", "FINANZAS / COBROS"],
@@ -2632,9 +2639,18 @@ const logisticsHubConfig = {
   logistics_carriers: { label: "Transporte", description: "Quién entrega", symbol: "◇", source: "carriers" },
   logistics_evidence: { label: "Evidencias", description: "Fotos y firmas", symbol: "◉", source: "evidence" },
   logistics_confirmation: { label: "Entregar", description: "Confirmar recepción", symbol: "●", source: "shipments" },
+  logistics_tracking: { label: "Rastreo", description: "Unidades en ruta", symbol: "⌖", source: "shipments" },
 };
 
+function clearLogisticsTrackingTimer() {
+  if (state.logisticsTrackingTimer) {
+    clearInterval(state.logisticsTrackingTimer);
+    state.logisticsTrackingTimer = null;
+  }
+}
+
 async function renderLogistics(view) {
+  clearLogisticsTrackingTimer();
   const token = beginPageRender();
   if (!state.logisticsOptions) state.logisticsOptions = await api("/api/logistics/options");
   const control = await api("/api/logistics/control");
@@ -2642,8 +2658,32 @@ async function renderLogistics(view) {
   if (view !== "logistics_control" && logisticsHubConfig[view]) state.logisticsHubSection = view;
   const stage = logisticsHubConfig[state.logisticsHubSection] ? state.logisticsHubSection : "logistics_preparation";
   state.logisticsHubSection = stage;
+  if (stage === "logistics_tracking") {
+    const inTransit = control.shipments.filter((row) => row.status === "in_transit");
+    const summaries = await Promise.all(
+      inTransit.map(async (row) => {
+        try {
+          return [row.id, await api("/api/logistics/shipments/" + row.id + "/tracking-summary")];
+        } catch {
+          return [row.id, null];
+        }
+      }),
+    );
+    if (!renderIsCurrent(token)) return;
+    state.logisticsTrackingSummaries = Object.fromEntries(summaries);
+    state.logisticsTrackingUpdatedAt = new Date().toISOString();
+  }
   pageContent.innerHTML = logisticsHubHeader(control, stage) + '<section class="trade-workspace">' + logisticsPage(stage, control) + '</section>';
   bindLogisticsEvents();
+  if (stage === "logistics_tracking" && !state.logisticsTrackingPaused) {
+    state.logisticsTrackingTimer = setInterval(() => {
+      if (state.user && logisticsViews.has(state.currentView) && state.logisticsHubSection === "logistics_tracking" && !state.logisticsTrackingPaused) {
+        void renderLogistics("logistics_tracking");
+      } else {
+        clearLogisticsTrackingTimer();
+      }
+    }, 30_000);
+  }
 }
 
 function logisticsHubHeader(control, activeStage) {
@@ -2652,6 +2692,7 @@ function logisticsHubHeader(control, activeStage) {
     if (key === "logistics_picking") return control.shipments.filter((row) => ["picking", "picked"].includes(row.status)).length;
     if (key === "logistics_packing") return control.shipments.filter((row) => ["packed", "in_transit"].includes(row.status)).length;
     if (key === "logistics_confirmation") return control.shipments.filter((row) => ["in_transit", "delivered"].includes(row.status)).length;
+    if (key === "logistics_tracking") return control.shipments.filter((row) => row.status === "in_transit").length;
     return control[config.source].length;
   };
   const stages = Object.entries(logisticsHubConfig).map(([key, config]) => ({ key, ...config, count: countFor(key, config) }));
@@ -2686,6 +2727,7 @@ function logisticsPage(view, control) {
     logistics_carriers: logisticsCarriersPage,
     logistics_evidence: logisticsEvidencePage,
     logistics_confirmation: logisticsConfirmationPage,
+    logistics_tracking: logisticsTrackingPage,
   };
   return pages[view](control);
 }
@@ -2740,6 +2782,60 @@ function logisticsConfirmationPage(control) {
   return logisticsLead("ÚLTIMA MILLA", "Entregas", "Despacha, documenta la recepción y genera automáticamente la entrega de Ventas.") + logisticsShipmentTable(rows, "confirmation");
 }
 
+function logisticsTrackingPage(control) {
+  const rows = control.shipments.filter((row) => row.status === "in_transit");
+  const pauseLabel = state.logisticsTrackingPaused ? "Reanudar actualización" : "Pausar actualización";
+  const actions = '<div class="table-actions"><button id="refresh-logistics-tracking" class="button ghost" type="button">Actualizar</button><button id="toggle-logistics-tracking-refresh" class="button secondary" type="button">' + pauseLabel + '</button></div>';
+  const statusNote = state.logisticsTrackingPaused
+    ? "Actualización automática en pausa."
+    : "Actualización automática cada 30 segundos" + (state.logisticsTrackingUpdatedAt ? " · Última consulta: " + formatDate(state.logisticsTrackingUpdatedAt) : ".");
+  return logisticsLead("RASTREO EN VIVO", "Embarques en tránsito", statusNote, actions) +
+    '<div class="table-wrap"><table><thead><tr><th>Embarque / cliente</th><th>Ruta / unidad</th><th>Última posición</th><th>Métricas</th><th>Señal</th><th></th></tr></thead><tbody>' +
+    (rows.length ? rows.map(logisticsTrackingRow).join("") : '<tr><td colspan="6">' + emptyMarkup("Sin embarques en tránsito", "Los embarques despachados aparecerán aquí mientras estén en ruta.") + '</td></tr>') +
+    '</tbody></table></div>';
+}
+
+function logisticsTrackingRow(row) {
+  const summary = state.logisticsTrackingSummaries[row.id];
+  const lastPos = summary?.lastPosition || null;
+  const driverLabel = row.driver_display_name || row.route_driver_name || row.route_driver_code || "Sin chofer";
+  const routeLabel = row.route_folio ? row.route_folio + " · " + row.route_name : "Sin ruta";
+  const originDest = (row.route_origin || "Origen pendiente") + " → " + (row.route_destination || "Destino pendiente");
+  const elapsedMs = lastPos ? Math.max(0, Date.now() - new Date(lastPos.recordedAt).getTime()) : Infinity;
+  const noSignal = !lastPos || elapsedMs > 10 * 60 * 1000;
+  const signalBadge = noSignal
+    ? '<span class="badge danger">Sin señal</span>'
+    : '<span class="badge success">En línea</span>';
+  const positionHtml = lastPos
+    ? '<strong>' + Number(lastPos.latitude).toFixed(5) + ', ' + Number(lastPos.longitude).toFixed(5) + '</strong><small>' + formatDate(lastPos.recordedAt) + ' · ' + escapeHtml(formatTrackingElapsed(elapsedMs)) + '</small>'
+    : '<strong>Sin puntos GPS</strong><small>Esperando transmisión del chofer</small>';
+  const metricsHtml = summary
+    ? '<strong>' + Number(summary.totalKm || 0).toFixed(2) + ' km · Punta ' + Number(summary.maxSpeedKmh || 0).toFixed(1) + ' km/h</strong><small>Prom. mov.: ' + Number(summary.avgMovingSpeedKmh || 0).toFixed(1) + ' km/h · Paradas: ' + Number(summary.stopCount || 0) + ' (' + Number(summary.stoppedMinutes || 0) + ' min)</small>'
+    : '<small>Resumen no disponible</small>';
+  const mapUrl = lastPos
+    ? 'https://www.openstreetmap.org/?mlat=' + encodeURIComponent(lastPos.latitude) + '&mlon=' + encodeURIComponent(lastPos.longitude)
+    : "";
+  const mapLink = mapUrl
+    ? '<a class="link-button" href="' + mapUrl + '" target="_blank" rel="noopener noreferrer">Ver en mapa</a>'
+    : '';
+  return '<tr><td><strong>' + escapeHtml(row.folio) + '</strong><small>' + escapeHtml(row.customer_name) + '</small></td>' +
+    '<td><strong>' + escapeHtml(routeLabel) + '</strong><small>' + escapeHtml(driverLabel + (row.route_vehicle_plate ? ' · ' + row.route_vehicle_plate : '')) + '</small><small>' + escapeHtml(originDest) + '</small></td>' +
+    '<td>' + positionHtml + '</td>' +
+    '<td>' + metricsHtml + '</td>' +
+    '<td>' + signalBadge + '</td>' +
+    '<td><div class="table-actions">' + mapLink + '<button class="link-button" data-logistics-detail="' + row.id + '">Ver</button></div></td></tr>';
+}
+
+function formatTrackingElapsed(elapsedMs) {
+  if (!Number.isFinite(elapsedMs)) return "Sin registro";
+  const minutes = Math.floor(elapsedMs / 60_000);
+  if (minutes < 1) return "Hace unos segundos";
+  if (minutes < 60) return "Hace " + minutes + " min";
+  const hours = Math.floor(minutes / 60);
+  const remMinutes = minutes % 60;
+  return "Hace " + hours + " h" + (remMinutes ? " " + remMinutes + " min" : "");
+}
+
 function logisticsShipmentTable(rows, mode) {
   return '<div class="table-wrap"><table><thead><tr><th>Embarque / pedido</th><th>Cliente</th><th>Avance</th><th>Ruta</th><th>Estado</th><th></th></tr></thead><tbody>' +
     (rows.length ? rows.map((row) => '<tr><td><strong>' + escapeHtml(row.folio) + '</strong><small>' + escapeHtml(row.order_folio) + ' · ' + escapeHtml(row.warehouse_code) + '</small></td><td><strong>' + escapeHtml(row.customer_name) + '</strong><small>' + escapeHtml(row.shipping_address || "Sin dirección capturada") + '</small></td><td>' + logisticsProgress(row) + '</td><td>' + escapeHtml(row.route_folio ? row.route_folio + ' · ' + row.route_name : row.carrier_name || "Sin ruta") + '</td><td>' + logisticsStatusBadge(row.status) + '</td><td><div class="table-actions">' + logisticsRowActions(row, mode) + '</div></td></tr>').join("") : '<tr><td colspan="6">' + emptyMarkup("Sin embarques en esta etapa", "Los registros aparecerán conforme avance el flujo.") + '</td></tr>') + '</tbody></table></div>';
@@ -2775,6 +2871,11 @@ function bindLogisticsEvents() {
   $("#new-logistics-route")?.addEventListener("click", openLogisticsRouteModal);
   $("#new-logistics-carrier")?.addEventListener("click", openLogisticsCarrierModal);
   $("#new-logistics-evidence")?.addEventListener("click", () => openLogisticsEvidenceModal());
+  $("#refresh-logistics-tracking")?.addEventListener("click", () => renderLogistics("logistics_tracking"));
+  $("#toggle-logistics-tracking-refresh")?.addEventListener("click", () => {
+    state.logisticsTrackingPaused = !state.logisticsTrackingPaused;
+    renderLogistics("logistics_tracking");
+  });
   pageContent.onclick = async (event) => {
     const stage = event.target.closest("[data-logistics-stage]");
     if (stage) { state.logisticsHubSection = stage.dataset.logisticsStage; return renderLogistics("logistics_control"); }
@@ -2803,7 +2904,7 @@ function openLogisticsCarrierModal() {
 }
 
 function openLogisticsRouteModal() {
-  $("#entity-modal-content").innerHTML = '<form id="logistics-route-form"><div class="modal-head"><div><span class="eyebrow">RUTA DE ENTREGA</span><h2>Nueva ruta</h2><p class="muted">Programa el trayecto y responsable de transporte.</p></div><button type="button" data-close-modal>×</button></div>' + automaticCodeBanner("RLE-000000", true) + '<div class="form-grid"><label>Nombre de ruta<input name="name" required /></label><label>Fecha<input name="routeDate" type="date" value="' + todayInput() + '" required /></label><label>Transportista<select name="carrierId"><option value="">Flota propia / pendiente</option>' + logisticsCarrierOptions() + '</select></label><label>Conductor<input name="driverName" /></label><label>Placas / unidad<input name="vehiclePlate" /></label><label>Origen<input name="origin" /></label><label>Destino<input name="destination" /></label></div><label>Notas<textarea name="notes" rows="3"></textarea></label><p class="form-error hidden"></p><div class="modal-actions"><button class="button ghost" type="button" data-close-modal>Cancelar</button><button class="button primary" type="submit">Guardar ruta</button></div></form>';
+  $("#entity-modal-content").innerHTML = '<form id="logistics-route-form"><div class="modal-head"><div><span class="eyebrow">RUTA DE ENTREGA</span><h2>Nueva ruta</h2><p class="muted">Programa el trayecto y responsable de transporte.</p></div><button type="button" data-close-modal>×</button></div>' + automaticCodeBanner("RLE-000000", true) + '<div class="form-grid"><label>Nombre de ruta<input name="name" required /></label><label>Fecha<input name="routeDate" type="date" value="' + todayInput() + '" required /></label><label>Transportista<select name="carrierId"><option value="">Flota propia / pendiente</option>' + logisticsCarrierOptions() + '</select></label><label>Código chofer (app)<input name="driverCode" placeholder="Ej. CHOFER-001" /></label><label>Conductor<input name="driverName" /></label><label>Placas / unidad<input name="vehiclePlate" /></label><label>Origen<input name="origin" /></label><label>Destino<input name="destination" /></label><label>Tiempo estimado (min)<input name="estimatedMinutes" type="number" min="1" step="1" /></label></div><label>Notas<textarea name="notes" rows="3"></textarea></label><p class="form-error hidden"></p><div class="modal-actions"><button class="button ghost" type="button" data-close-modal>Cancelar</button><button class="button primary" type="submit">Guardar ruta</button></div></form>';
   bindModuleForm("#logistics-route-form", "/api/logistics/routes", null, "Ruta"); entityDialog.showModal();
 }
 
