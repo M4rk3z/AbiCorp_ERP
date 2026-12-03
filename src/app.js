@@ -10,6 +10,7 @@ import { masterDefinitions } from "./core/masters.js";
 import * as inventory from "./core/inventory.js";
 import * as sales from "./core/sales.js";
 import * as production from "./core/production.js";
+import * as productionFeed from "./core/production-feed.js";
 import * as quality from "./core/quality.js";
 import * as maintenance from "./core/maintenance.js";
 import * as logistics from "./core/logistics.js";
@@ -455,6 +456,7 @@ export function createTenantApplication(options = {}) {
     if (productionOrderMatch && method === "GET") return productionOrderDetail(res, context, Number(productionOrderMatch[1]));
     const productionOrderActionMatch = path.match(/^\/api\/production\/orders\/(\d+)\/action$/);
     if (productionOrderActionMatch && method === "POST") return productionOrderAction(req, res, context, Number(productionOrderActionMatch[1]));
+    if (path.startsWith("/api/production/feed/")) return handleProductionFeedApi(req, res, context, path, method);
     throw apiRouteNotFound();
   }
 
@@ -1844,6 +1846,160 @@ export function createTenantApplication(options = {}) {
     const result = production.orderAction(db, id, body, context.user.id);
     moduleAudit(req, context, "production", `production.order_${action}`, `Acción ${action} aplicada a producción`, result, body, "production_order");
     sendJson(res, 200, result);
+  }
+
+  // Producción forrajera: rutas /api/production/feed/* (lógica en src/core/production-feed.js).
+  function handleProductionFeedApi(req, res, context, path, method) {
+    if (path === "/api/production/feed/options" && method === "GET") return productionFeedOptions(res, context);
+    if (path === "/api/production/feed/control" && method === "GET") return productionFeedControl(res, context);
+    if (path === "/api/production/feed/formulas" && method === "POST") return productionFeedFormulaCreate(req, res, context);
+    const formulaMatch = path.match(/^\/api\/production\/feed\/formulas\/(\d+)$/);
+    if (formulaMatch && method === "GET") return productionFeedFormulaDetail(res, context, Number(formulaMatch[1]));
+    if (formulaMatch && method === "PATCH") return productionFeedFormulaUpdate(req, res, context, Number(formulaMatch[1]));
+    const formulaActionMatch = path.match(/^\/api\/production\/feed\/formulas\/(\d+)\/(version|activate)$/);
+    if (formulaActionMatch && method === "POST") return productionFeedFormulaAction(req, res, context, Number(formulaActionMatch[1]), formulaActionMatch[2]);
+    const mixerMatch = path.match(/^\/api\/production\/feed\/mixers\/(\d+)$/);
+    if (mixerMatch && method === "PATCH") return productionFeedMixerUpdate(req, res, context, Number(mixerMatch[1]));
+    if (path === "/api/production/feed/orders" && method === "POST") return productionFeedOrderCreate(req, res, context);
+    const feedOrderMatch = path.match(/^\/api\/production\/feed\/orders\/(\d+)$/);
+    if (feedOrderMatch && method === "GET") return productionFeedOrderDetail(res, context, Number(feedOrderMatch[1]));
+    const feedOrderBatchesMatch = path.match(/^\/api\/production\/feed\/orders\/(\d+)\/batches$/);
+    if (feedOrderBatchesMatch && method === "POST") return productionFeedOrderReplan(req, res, context, Number(feedOrderBatchesMatch[1]));
+    const batchMatch = path.match(/^\/api\/production\/feed\/batches\/(\d+)$/);
+    if (batchMatch && method === "GET") return productionFeedBatchDetail(res, context, Number(batchMatch[1]));
+    const batchWeighingsMatch = path.match(/^\/api\/production\/feed\/batches\/(\d+)\/weighings$/);
+    if (batchWeighingsMatch && method === "PATCH") return productionFeedBatchWeighings(req, res, context, Number(batchWeighingsMatch[1]));
+    const batchActionMatch = path.match(/^\/api\/production\/feed\/batches\/(\d+)\/(start|close)$/);
+    if (batchActionMatch && method === "POST") return productionFeedBatchAction(req, res, context, Number(batchActionMatch[1]), batchActionMatch[2]);
+    const orderLotsMatch = path.match(/^\/api\/production\/feed\/orders\/(\d+)\/lots$/);
+    if (orderLotsMatch && method === "POST") return productionFeedLotCreate(req, res, context, Number(orderLotsMatch[1]));
+    if (path === "/api/production/feed/lots" && method === "GET") return productionFeedLots(res, context);
+    const lotMatch = path.match(/^\/api\/production\/feed\/lots\/(\d+)$/);
+    if (lotMatch && method === "GET") return productionFeedLotDetail(res, context, Number(lotMatch[1]));
+    const lotCompleteMatch = path.match(/^\/api\/production\/feed\/lots\/(\d+)\/complete$/);
+    if (lotCompleteMatch && method === "POST") return productionFeedLotComplete(req, res, context, Number(lotCompleteMatch[1]));
+    throw apiRouteNotFound();
+  }
+
+  async function productionFeedLotCreate(req, res, context, orderId) {
+    requirePermission(context, "production.execute");
+    const body = await readJson(req);
+    const result = productionFeed.registerFinishedLot(db, orderId, body, context.user.id);
+    moduleAudit(req, context, "production", "production.feed_lot_received", "Lote de alimento terminado registrado", result, body, "feed_lot");
+    sendJson(res, 201, result);
+  }
+
+  function productionFeedLots(res, context) {
+    requirePermission(context, "production.view");
+    sendJson(res, 200, { lots: productionFeed.listLots(db) });
+  }
+
+  function productionFeedLotDetail(res, context, id) {
+    requirePermission(context, "production.view");
+    sendJson(res, 200, productionFeed.lotDetail(db, id));
+  }
+
+  async function productionFeedLotComplete(req, res, context, id) {
+    requirePermission(context, "production.execute");
+    await readJson(req);
+    const result = productionFeed.completeFinishedLot(db, id, context.user.id);
+    moduleAudit(req, context, "production", "production.feed_lot_completed", "Entrada de lote de alimento completada", result, { lotDetailId: id }, "feed_lot");
+    sendJson(res, 200, result);
+  }
+
+  function productionFeedBatchDetail(res, context, id) {
+    requirePermission(context, "production.view");
+    sendJson(res, 200, productionFeed.batchDetail(db, id));
+  }
+
+  async function productionFeedBatchWeighings(req, res, context, id) {
+    requirePermission(context, "production.execute");
+    const body = await readJson(req);
+    const result = productionFeed.saveWeighings(db, id, body, context.user.id);
+    moduleAudit(req, context, "production", "production.feed_batch_weighed", "Pesaje de bachada registrado", result, body, "feed_batch");
+    sendJson(res, 200, result);
+  }
+
+  async function productionFeedBatchAction(req, res, context, id, action) {
+    requirePermission(context, "production.execute");
+    const body = await readJson(req);
+    const result = action === "start"
+      ? productionFeed.startBatch(db, id, body, context.user.id)
+      : productionFeed.closeBatch(db, id, context.user.id);
+    moduleAudit(req, context, "production", `production.feed_batch_${action === "start" ? "started" : "closed"}`,
+      action === "start" ? "Bachada iniciada" : "Bachada cerrada", result, { batchId: id, ...body }, "feed_batch");
+    sendJson(res, 200, result);
+  }
+
+  async function productionFeedMixerUpdate(req, res, context, id) {
+    requirePermission(context, "production.manage");
+    const body = await readJson(req);
+    const result = productionFeed.setMixerCapacity(db, id, body, context.user.id);
+    moduleAudit(req, context, "production", "production.feed_mixer_updated", "Capacidad de mezcladora actualizada", result, body, "resource");
+    sendJson(res, 200, result);
+  }
+
+  async function productionFeedOrderCreate(req, res, context) {
+    requirePermission(context, "production.manage");
+    const body = await readJson(req);
+    const result = productionFeed.createFeedOrder(db, body, context.user.id);
+    moduleAudit(req, context, "production", "production.feed_order_created", "Orden de planta creada", result, body, "production_order");
+    sendJson(res, 201, result);
+  }
+
+  function productionFeedOrderDetail(res, context, id) {
+    requirePermission(context, "production.view");
+    sendJson(res, 200, productionFeed.orderPlant(db, id));
+  }
+
+  async function productionFeedOrderReplan(req, res, context, id) {
+    requirePermission(context, "production.manage");
+    const body = await readJson(req);
+    const result = productionFeed.planBatches(db, id, body, context.user.id);
+    moduleAudit(req, context, "production", "production.feed_batches_planned", "Plan de bachadas actualizado", result, body, "production_order");
+    sendJson(res, 200, result);
+  }
+
+  function productionFeedOptions(res, context) {
+    requirePermission(context, "production.view");
+    sendJson(res, 200, productionFeed.options(db));
+  }
+
+  function productionFeedControl(res, context) {
+    requirePermission(context, "production.view");
+    sendJson(res, 200, productionFeed.control(db));
+  }
+
+  function productionFeedFormulaDetail(res, context, id) {
+    requirePermission(context, "production.view");
+    sendJson(res, 200, productionFeed.formulaDetail(db, id));
+  }
+
+  async function productionFeedFormulaCreate(req, res, context) {
+    requirePermission(context, "production.manage");
+    const body = await readJson(req);
+    const result = productionFeed.createFormula(db, body, context.user.id);
+    moduleAudit(req, context, "production", "production.feed_formula_created", "Fórmula de alimento creada", result, body, "feed_formula");
+    sendJson(res, 201, result);
+  }
+
+  async function productionFeedFormulaUpdate(req, res, context, id) {
+    requirePermission(context, "production.manage");
+    const body = await readJson(req);
+    const result = productionFeed.updateFormula(db, id, body, context.user.id);
+    moduleAudit(req, context, "production", "production.feed_formula_updated", "Fórmula de alimento actualizada", result, body, "feed_formula");
+    sendJson(res, 200, result);
+  }
+
+  async function productionFeedFormulaAction(req, res, context, id, action) {
+    requirePermission(context, "production.manage");
+    await readJson(req);
+    const result = action === "activate"
+      ? productionFeed.activateFormula(db, id, context.user.id)
+      : productionFeed.newFormulaVersion(db, id, context.user.id);
+    const summary = action === "activate" ? "Fórmula de alimento activada" : "Nueva versión de fórmula de alimento";
+    moduleAudit(req, context, "production", `production.feed_formula_${action === "activate" ? "activated" : "versioned"}`, summary, result, { formulaId: id }, "feed_formula");
+    sendJson(res, action === "activate" ? 200 : 201, result);
   }
 
   function qualityOptions(res, context) {

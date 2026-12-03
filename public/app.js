@@ -118,6 +118,7 @@ const inventoryViews = new Set([
 const masterHubViews = new Set(["masters_hub"]);
 const salesViews = new Set(["sales_control"]);
 const productionViews = new Set(["production_control"]);
+const productionFeedViews = new Set(["production_feed", "production_feed_formulas", "production_feed_plant", "production_feed_lots"]); productionFeedViews.forEach((view) => productionViews.add(view));
 const qualityViews = new Set(["quality_control"]);
 const maintenanceViews = new Set(["maintenance_control", "maintenance_equipment", "maintenance_plans", "maintenance_requests", "maintenance_orders", "maintenance_parts", "maintenance_downtimes", "maintenance_history"]);
 const logisticsViews = new Set(["logistics_control", "logistics_preparation", "logistics_picking", "logistics_packing", "logistics_routes", "logistics_carriers", "logistics_evidence", "logistics_confirmation", "logistics_tracking"]);
@@ -437,6 +438,7 @@ const viewPrefetchPaths = {
   masters_hub: ["/api/masters/options"],
   sales_control: ["/api/sales/options", "/api/sales/control"],
   production_control: ["/api/production/options", "/api/production/control"],
+  production_feed: ["/api/production/feed/control"],
   purchases_control: ["/api/purchases/options", "/api/purchases/control"],
   quality_control: ["/api/quality/options", "/api/quality/control"],
   maintenance_control: ["/api/maintenance/options", "/api/maintenance/control"],
@@ -588,6 +590,7 @@ async function navigate(view) {
     purchases_returns: ["Devolución", "COMPRAS / DEVOLUCIONES"], purchases_invoices: ["Factura de proveedor", "COMPRAS / FACTURAS"],
     sales_control: ["Mis ventas", "VENTAS / CONTROL VISUAL"],
     production_control: ["Mi producción", "PRODUCCIÓN / CONTROL VISUAL"],
+    production_feed: ["Planta forrajera", "PRODUCCIÓN / PLANTA FORRAJERA"], production_feed_formulas: ["Fórmulas", "PRODUCCIÓN / PLANTA FORRAJERA / FÓRMULAS"], production_feed_plant: ["Orden en planta", "PRODUCCIÓN / PLANTA FORRAJERA / ORDEN EN PLANTA"], production_feed_lots: ["Lotes de alimento", "PRODUCCIÓN / PLANTA FORRAJERA / LOTES"],
     quality_control: ["Mi calidad", "CALIDAD / CONTROL VISUAL"],
     maintenance_control: ["Programa anual", "MANTENIMIENTO / PROGRAMA ISO"],
     maintenance_equipment: ["Equipos", "MANTENIMIENTO / EQUIPOS"], maintenance_plans: ["Planes preventivos", "MANTENIMIENTO / PLANES PREVENTIVOS"],
@@ -625,6 +628,7 @@ async function navigate(view) {
     else if (inventoryViews.has(view)) await renderInventory(view);
     else if (purchasesViews.has(view)) await renderPurchases(view);
     else if (salesViews.has(view)) await renderSales(view);
+    else if (productionFeedViews.has(view)) await renderProductionFeed(view);
     else if (productionViews.has(view)) await renderProduction(view);
     else if (qualityViews.has(view)) await renderQuality(view);
     else if (maintenanceViews.has(view)) await renderMaintenance(view);
@@ -4452,6 +4456,22 @@ async function loadHrUiModule() {
 async function renderHr() {
   const module = await loadHrUiModule();
   return module.render();
+}
+
+let productionUiModulePromise = null;
+
+async function loadProductionUiModule() {
+  if (!productionUiModulePromise) {
+    productionUiModulePromise = import("./modules/production.js?v=20261203-03")
+      .then(({ createProductionModule }) => createProductionModule({ $, $$, state, api, hasPermission, pageContent, entityDialog, confirmAction, beginPageRender, renderIsCurrent, navigate, escapeHtml, escapeAttribute, toast, formatDate, inventoryNumber, money, emptyMarkup, metricCard, productionStatusBadge, productionFactoryScene }))
+      .catch((error) => { productionUiModulePromise = null; throw error; });
+  }
+  return productionUiModulePromise;
+}
+
+async function renderProductionFeed(view) {
+  const module = await loadProductionUiModule();
+  return module.render(view);
 }
 
 function workforceStatus(status) {
