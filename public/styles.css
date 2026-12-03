@@ -5033,3 +5033,17 @@ button.organization-chart-node:hover { border-color: var(--forest); transform: t
 ) {
   border-radius: var(--radius-card);
 }
+
+/* ── Producción forrajera (public/modules/production.js) ─────────────────── */
+.feed-row-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; }
+.maintenance-context-bar .feed-row-actions { flex: 0 1 auto; }
+.feed-weigh-table { max-height: none; }
+.feed-weigh-table table { min-width: 760px; }
+.feed-weigh-table td { padding: 10px 12px; }
+.feed-weigh-table input, .feed-weigh-table select { min-height: 46px; padding: 10px 12px; }
+.feed-weigh-table input[data-weigh-actual] { max-width: 130px; font-size: .95rem; font-weight: 750; font-variant-numeric: tabular-nums; }
+.feed-weigh-table td small { display: block; margin-top: 3px; }
+@media (max-width: 820px) {
+  .feed-row-actions { justify-content: flex-start; }
+  .maintenance-context-bar:has(.feed-row-actions) { flex-direction: column; align-items: flex-start; }
+}
