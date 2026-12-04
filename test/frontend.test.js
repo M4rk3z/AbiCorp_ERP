@@ -276,7 +276,7 @@ test("la gestión de usuarios queda fuera de la web operativa", () => {
 });
 
 test("los módulos con una sola pantalla son accesos directos", () => {
-  const directViews = ["dashboard", "masters_hub", "inventory_stock", "purchases_control", "sales_control", "production_control", "quality_control", "maintenance_control", "safety_control", "logistics_control", "finance_control", "settings"];
+  const directViews = ["dashboard", "masters_hub", "inventory_stock", "purchases_control", "sales_control", "quality_control", "maintenance_control", "safety_control", "logistics_control", "finance_control", "settings"];
   for (const view of directViews) {
     assert.match(html, new RegExp(`class="nav-item nav-direct[^"]*" data-view="${view}"`));
   }

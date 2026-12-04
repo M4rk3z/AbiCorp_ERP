@@ -11,6 +11,7 @@ import * as inventory from "./core/inventory.js";
 import * as sales from "./core/sales.js";
 import * as production from "./core/production.js";
 import * as productionFeed from "./core/production-feed.js";
+import * as productionProfiles from "./core/production-profiles.js";
 import * as quality from "./core/quality.js";
 import * as maintenance from "./core/maintenance.js";
 import * as logistics from "./core/logistics.js";
@@ -1878,7 +1879,23 @@ export function createTenantApplication(options = {}) {
     if (lotMatch && method === "GET") return productionFeedLotDetail(res, context, Number(lotMatch[1]));
     const lotCompleteMatch = path.match(/^\/api\/production\/feed\/lots\/(\d+)\/complete$/);
     if (lotCompleteMatch && method === "POST") return productionFeedLotComplete(req, res, context, Number(lotCompleteMatch[1]));
+    if (path === "/api/production/feed/profiles" && method === "GET") return productionProfilesList(res, context);
+    const profileMatch = path.match(/^\/api\/production\/feed\/profiles\/(\d+)$/);
+    if (profileMatch && method === "PATCH") return productionProfileSave(req, res, context, Number(profileMatch[1]));
     throw apiRouteNotFound();
+  }
+
+  function productionProfilesList(res, context) {
+    requirePermission(context, "production.view");
+    sendJson(res, 200, productionProfiles.listProfiles(db));
+  }
+
+  async function productionProfileSave(req, res, context, itemId) {
+    requirePermission(context, "production.manage");
+    const body = await readJson(req);
+    const result = productionProfiles.saveProfile(db, itemId, body, context.user.id);
+    moduleAudit(req, context, "production", "production.item_profile_saved", "Perfil de producción del artículo guardado", result, body, "item");
+    sendJson(res, result.created ? 201 : 200, result);
   }
 
   async function productionFeedLotCreate(req, res, context, orderId) {
