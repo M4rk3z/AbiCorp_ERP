@@ -15,6 +15,8 @@ export function createProductionModule(context) {
   const PACKAGING = { bulk: "Granel", bag: "Bulto" };
   const BATCH_STATUS = { pending: ["Pendiente", "warn"], in_progress: ["En pesaje", ""], posting: ["En registro", "warn"], closed: ["Cerrada", ""], cancelled: ["Cancelada", "danger"] };
   const OPEN = ["planned", "released", "in_progress", "paused"];
+  const ROLE = { ingredient: "Ingrediente", premix: "Premezcla", finished: "Producto terminado", packaging: "Empaque" };
+  const ITEM_TYPE = { finished: "Producto terminado", raw_material: "Materia prima", consumable: "Consumible" };
 
   async function render(view) {
     const token = beginPageRender();
@@ -108,7 +110,7 @@ export function createProductionModule(context) {
     const f = existing?.formula;
     const lines = (existing?.lines || []).map((row) => ({ itemId: row.item_id, sku: row.sku, name: row.item_name, cost: Number(row.standard_cost), inclusionPct: Number(row.inclusion_pct), tolerancePct: Number(row.tolerance_pct) }));
     const productOptions = '<option value="">Selecciona un producto</option>' + options.products.map((row) => '<option value="' + row.id + '"' + (f?.product_id === row.id ? " selected" : "") + '>' + escapeHtml(row.sku) + ' · ' + escapeHtml(row.name) + '</option>').join("");
-    const ingredientOptions = '<option value="">Selecciona un ingrediente</option>' + options.ingredients.map((row) => '<option value="' + row.id + '">' + escapeHtml(row.sku) + ' · ' + escapeHtml(row.name) + '</option>').join("");
+    const ingredientOptions = '<option value="">Selecciona un ingrediente</option>' + options.ingredients.map((row) => '<option value="' + row.id + '">' + escapeHtml(row.sku) + ' · ' + escapeHtml(row.name) + (row.role === "premix" ? " · premezcla" : "") + (row.max_inclusion_pct != null ? " · máx. " + inventoryNumber(row.max_inclusion_pct) + "%" : "") + (row.role ? "" : " · sin perfil") + '</option>').join("");
     $("#entity-modal-content").classList.add("wide");
     $("#entity-modal-content").innerHTML = '<form id="feed-formula-form"><div class="modal-head"><div><span class="eyebrow">FORMULACIÓN' + (f ? " · " + escapeHtml(f.folio) : "") + '</span><h2>' + (f ? "Editar fórmula v" + f.version : "Nueva fórmula") + '</h2><p class="muted">Inclusión en % sobre 1,000 kg. Solo productos e ingredientes en kg.</p></div><button type="button" data-close-modal>×</button></div>' +
       '<div class="form-grid"><label>Producto<select name="productId" id="feed-formula-product" required' + (f ? " disabled" : "") + '>' + productOptions + '</select></label><label>Clave<input name="code" maxlength="12" required value="' + escapeAttribute(f?.code || "") + '" placeholder="ENG01" /></label>' +
@@ -130,7 +132,16 @@ export function createProductionModule(context) {
         lines.map((row, index) => '<tr><td><strong>' + escapeHtml(row.sku) + '</strong><small>' + escapeHtml(row.name) + '</small></td><td>' + inventoryNumber(row.inclusionPct) + '%</td><td>' + inventoryNumber(row.inclusionPct * 10) + '</td><td>±' + inventoryNumber(row.tolerancePct) + '%</td><td>$' + money(row.inclusionPct * 10 * row.cost) + '</td><td><button type="button" class="link-button danger-link" data-remove-feed-line="' + index + '">Quitar</button></td></tr>').join("") +
         '</tbody></table></div>' : emptyMarkup("Sin ingredientes", "Agrega cada ingrediente con su % de inclusión.");
     };
-    $("#feed-formula-product").onchange = refreshRoutes;
+    // Al elegir el producto se toman presentación, especie y etapa de su perfil, sin pisar lo ya capturado.
+    const fillFromProfile = () => {
+      const product = options.products.find((row) => row.id === Number($("#feed-formula-product").value));
+      const form = $("#feed-formula-form");
+      if (!product || f) return;
+      if (product.presentation) form.elements.presentation.value = product.presentation;
+      if (product.species && !form.elements.species.value) form.elements.species.value = product.species;
+      if (product.stage && !form.elements.stage.value) form.elements.stage.value = product.stage;
+    };
+    $("#feed-formula-product").onchange = () => { refreshRoutes(); fillFromProfile(); };
     refreshRoutes(); renderLines();
     $("#feed-line-add").onclick = () => {
       const item = options.ingredients.find((row) => row.id === Number($("#feed-line-item").value));
@@ -138,6 +149,7 @@ export function createProductionModule(context) {
       if (lines.some((row) => row.itemId === item.id)) return toast("El ingrediente ya está en la fórmula.", "error");
       const pct = Number($("#feed-line-pct").value);
       if (!(pct > 0 && pct <= 100)) return toast("Captura un % de inclusión entre 0 y 100.", "error");
+      if (item.max_inclusion_pct != null && pct > Number(item.max_inclusion_pct)) return toast(item.sku + " admite como máximo " + inventoryNumber(item.max_inclusion_pct) + "% de inclusión.", "error");
       lines.push({ itemId: item.id, sku: item.sku, name: item.name, cost: Number(item.standard_cost), inclusionPct: pct, tolerancePct: Number($("#feed-line-tol").value || 0) });
       $("#feed-line-pct").value = ""; renderLines();
     };
@@ -330,14 +342,16 @@ export function createProductionModule(context) {
   async function openLotModal() {
     const options = await feedOptions();
     const plant = await api("/api/production/feed/orders/" + state.feedOrderId, { cache: false });
+    const profile = options.products.find((row) => row.id === plant.order.item_id) || {};
+    const bagNote = profile.bag_item_id ? 'Se descontará un ' + escapeHtml(profile.bag_sku) + ' · ' + escapeHtml(profile.bag_name) + ' por bulto del almacén de la orden.' : 'El producto no tiene empaque asignado: no se descontarán costales.';
     $("#entity-modal-content").innerHTML = '<form id="feed-lot-form"><div class="modal-head"><div><span class="eyebrow">' + escapeHtml(plant.order.folio) + ' · PRODUCTO TERMINADO</span><h2>Registrar lote</h2><p class="muted">Consumido ' + inventoryNumber(plant.totals.consumedKg) + ' kg · ya ingresado ' + inventoryNumber(plant.totals.receivedKg) + ' kg.</p></div><button type="button" data-close-modal>×</button></div>' +
-      '<div class="form-grid"><label>Empaque<select name="packaging" id="feed-lot-packaging"><option value="bag">Bulto</option><option value="bulk">Granel</option></select></label>' +
+      '<div class="form-grid"><label>Empaque<select name="packaging" id="feed-lot-packaging"><option value="bag">Bulto</option><option value="bulk"' + (profile.packaging === "bulk" ? " selected" : "") + '>Granel</option></select></label>' +
       '<label>Presentación<select name="presentation"><option value="meal"' + (plant.formula.presentation === "meal" ? " selected" : "") + '>Harina</option><option value="pellet"' + (plant.formula.presentation === "pellet" ? " selected" : "") + '>Pellet</option></select></label>' +
-      '<label data-bag-field>Peso por bulto (kg)<input name="bagKg" type="number" min="0.001" step="0.001" value="40" /></label><label data-bag-field>Número de bultos<input name="bagCount" type="number" min="1" step="1" /></label>' +
+      '<label data-bag-field>Peso por bulto (kg)<input name="bagKg" type="number" min="0.001" step="0.001" value="' + escapeAttribute(profile.bag_kg ?? 40) + '" /></label><label data-bag-field>Número de bultos<input name="bagCount" type="number" min="1" step="1" /></label>' +
       '<label>Kg terminados<input name="totalKg" id="feed-lot-total" type="number" min="0.001" step="0.001" /></label>' +
       '<label>Lote<input name="lotNumber" maxlength="80" value="' + escapeAttribute(plant.suggestedLotNumber) + '" /></label>' +
       '<label>Almacén<select name="warehouseId">' + options.warehouses.map((row) => '<option value="' + row.id + '"' + (row.id === plant.order.warehouse_id ? " selected" : "") + '>' + escapeHtml(row.code) + ' · ' + escapeHtml(row.name) + '</option>').join("") + '</select></label></div>' +
-      '<p class="form-error hidden"></p><div class="modal-actions"><button type="button" class="button ghost" data-close-modal>Cancelar</button><button class="button primary" type="submit">Guardar en almacén</button></div></form>';
+      '<p class="muted" data-bag-field>' + bagNote + '</p><p class="form-error hidden"></p><div class="modal-actions"><button type="button" class="button ghost" data-close-modal>Cancelar</button><button class="button primary" type="submit">Guardar en almacén</button></div></form>';
     const form = $("#feed-lot-form");
     const sync = () => {
       const bag = form.elements.packaging.value === "bag";
@@ -377,7 +391,90 @@ export function createProductionModule(context) {
       '<section class="production-detail-metrics"><div><span>Kg terminados</span><strong>' + inventoryNumber(lot.total_kg) + '</strong></div><div><span>Empaque</span><strong>' + packagingText(lot) + '</strong></div><div><span>Merma de la orden</span><strong>' + inventoryNumber(d.totals.shrinkKg) + ' kg</strong></div><div><span>Entrada</span><strong>' + escapeHtml(lot.movement_folio || "Pendiente") + '</strong></div></section>' +
       '<div class="detail-section"><div class="panel-head"><div><h3>Ingredientes consumidos</h3><p>Lotes de materia prima pesados en las bachadas de la orden.</p></div><span>TRAZABILIDAD</span></div><div class="table-wrap embedded"><table><thead><tr><th>Ingrediente</th><th>Lote</th><th>Kg</th><th>Bachadas</th></tr></thead><tbody>' +
       (d.ingredients.length ? d.ingredients.map((row) => '<tr><td><strong>' + escapeHtml(row.sku) + '</strong><small>' + escapeHtml(row.item_name) + '</small></td><td>' + escapeHtml(row.lot_number || "Sin lote") + '</td><td>' + inventoryNumber(row.consumed_kg) + '</td><td>' + row.batch_count + '</td></tr>').join("") : '<tr><td colspan="4">' + emptyMarkup("Sin consumos", "La orden no tiene bachadas cerradas.") + '</td></tr>') +
-      '</tbody></table></div></div><div class="modal-actions"><button class="button primary" type="button" data-close-modal>Cerrar</button></div></div>';
+      '</tbody></table></div></div>' +
+      (d.packaging?.length ? '<div class="detail-section"><div class="panel-head"><div><h3>Empaque descontado</h3><p>Costales que salieron del almacén con este lote.</p></div><span>EMPAQUE</span></div><div class="table-wrap embedded"><table><thead><tr><th>Empaque</th><th>Cantidad</th><th>Salida</th></tr></thead><tbody>' +
+        d.packaging.map((row) => '<tr><td><strong>' + escapeHtml(row.sku) + '</strong><small>' + escapeHtml(row.item_name) + '</small></td><td>' + inventoryNumber(row.quantity) + '</td><td>' + escapeHtml(row.movement_folio || "—") + '</td></tr>').join("") + '</tbody></table></div></div>' : "") +
+      '<div class="modal-actions"><button class="button primary" type="button" data-close-modal>Cerrar</button></div></div>';
+    entityDialog.showModal();
+  }
+
+  // ── Datos maestros · Producción (perfiles de artículos) ────────────────────
+
+  async function renderProfilesMaster(switcherHtml) {
+    const token = beginPageRender();
+    const data = await api("/api/production/feed/profiles", { cache: false });
+    if (!renderIsCurrent(token)) return;
+    state.productionProfiles = data;
+    const filter = state.productionProfileFilter || "all";
+    const rows = filter === "all" ? data.records : data.records.filter((row) => (row.role || "none") === filter);
+    const filters = [["all", "Todos", data.summary.total], ["ingredient", "Ingredientes", data.summary.ingredient], ["premix", "Premezclas", data.summary.premix],
+      ["finished", "Terminados", data.summary.finished], ["packaging", "Empaques", data.summary.packaging], ["none", "Sin perfil", data.summary.withoutProfile]];
+    pageContent.innerHTML = '<section class="master-hub-topbar"><div><span class="eyebrow">INFORMACIÓN BASE DEL ERP</span><h2>Datos maestros</h2><p>Catálogos relacionados con los módulos habilitados para esta empresa.</p></div></section>' + switcherHtml +
+      contextBar("CONECTADO CON PRODUCCIÓN", "Perfiles de producción", "Define qué papel juega cada artículo en la planta. Las fórmulas y los lotes solo ofrecen lo que corresponde a cada papel.") +
+      '<section class="metrics">' + metricCard("Ingredientes", data.summary.ingredient + data.summary.premix, data.summary.premix + " premezcla(s)", "◆") +
+      metricCard("Productos terminados", data.summary.finished, "Con presentación y empaque", "▣") + metricCard("Empaques", data.summary.packaging, "Costales y etiquetas", "▤") +
+      metricCard("Sin perfil", data.summary.withoutProfile, "Siguen la regla general", "?") + '</section>' +
+      '<section class="panel"><div class="panel-head"><div><h3>Artículos para la planta</h3><p>Los artículos se dan de alta en Artículos; aquí se les asigna su papel.</p></div><span>' + rows.length + ' ARTÍCULO(S)</span></div>' +
+      '<div class="master-filters">' + filters.map(([key, label, count]) => '<button class="master-filter' + (filter === key ? " active" : "") + '" data-profile-filter="' + key + '">' + label + ' <span>' + count + '</span></button>').join("") + '</div>' +
+      '<div class="table-wrap embedded"><table><thead><tr><th>Artículo</th><th>Tipo</th><th>Papel</th><th>Detalle</th><th>Uso en fórmulas</th><th></th></tr></thead><tbody>' +
+      (rows.length ? rows.map(profileRow).join("") : '<tr><td colspan="6">' + emptyMarkup("Sin artículos", "Da de alta materias primas y productos terminados en Artículos.") + '</td></tr>') + '</tbody></table></div></section>';
+    pageContent.onclick = async (event) => {
+      const section = event.target.closest("[data-master-hub-section]");
+      if (section && section.dataset.masterHubSection !== "production_profiles") { state.masterHubSection = section.dataset.masterHubSection; state.masterHubQuery = ""; return navigate("masters_hub"); }
+      const chip = event.target.closest("[data-profile-filter]");
+      if (chip) { state.productionProfileFilter = chip.dataset.profileFilter; return navigate("masters_hub"); }
+      const edit = event.target.closest("[data-profile-edit]");
+      if (edit) openProfileModal(Number(edit.dataset.profileEdit));
+    };
+  }
+
+  function profileRow(row) {
+    const detail = row.role === "finished"
+      ? [PRESENTATION[row.presentation], row.packaging === "bag" ? "Bulto " + inventoryNumber(row.bag_kg) + " kg" + (row.bag_sku ? " · " + row.bag_sku : " · sin costal") : PACKAGING[row.packaging], row.species, row.stage].filter(Boolean).join(" · ")
+      : ["ingredient", "premix"].includes(row.role) ? [row.requires_lot ? "Exige lote" : "Lote opcional", row.max_inclusion_pct != null ? "Máx. " + inventoryNumber(row.max_inclusion_pct) + "%" : ""].filter(Boolean).join(" · ")
+      : row.role === "packaging" ? "Se descuenta al registrar lotes en bulto" : "Regla general: kg y control de inventario";
+    const usage = [row.ingredient_in ? row.ingredient_in + " como ingrediente" : "", row.product_of ? row.product_of + " como producto" : ""].filter(Boolean).join(" · ") || "—";
+    return '<tr><td><strong>' + escapeHtml(row.sku) + '</strong><small>' + escapeHtml(row.name) + ' · ' + escapeHtml(row.unit_symbol || "sin unidad") + '</small></td><td>' + escapeHtml(ITEM_TYPE[row.item_type] || row.item_type) + '</td><td>' +
+      (row.role ? '<span class="badge">● ' + ROLE[row.role] + '</span>' : '<span class="badge warn">● Sin perfil</span>') + '</td><td><small>' + escapeHtml(detail) + '</small></td><td><small>' + escapeHtml(usage) + '</small></td><td>' +
+      (hasPermission("production.manage") ? '<button class="link-button" data-profile-edit="' + row.item_id + '">' + (row.role ? "Editar" : "Asignar") + '</button>' : "") + '</td></tr>';
+  }
+
+  function openProfileModal(itemId) {
+    const data = state.productionProfiles, row = data.records.find((entry) => entry.item_id === itemId);
+    const suggested = row.role || (row.item_type === "finished" ? "finished" : row.item_type === "consumable" ? "packaging" : "ingredient");
+    const bagOptions = '<option value="">Sin costal</option>' + data.packagingItems.filter((item) => item.id !== itemId).map((item) => '<option value="' + item.id + '"' + (row.bag_item_id === item.id ? " selected" : "") + '>' + escapeHtml(item.sku) + ' · ' + escapeHtml(item.name) + '</option>').join("");
+    $("#entity-modal-content").innerHTML = '<form id="feed-profile-form"><div class="modal-head"><div><span class="eyebrow">PERFIL DE PRODUCCIÓN · ' + escapeHtml(row.sku) + '</span><h2>' + escapeHtml(row.name) + '</h2><p class="muted">' + escapeHtml(ITEM_TYPE[row.item_type] || row.item_type) + ' · ' + escapeHtml(row.unit_symbol || "sin unidad") + '</p></div><button type="button" data-close-modal>×</button></div>' +
+      '<div class="form-grid"><label>Papel en la planta<select name="role" id="feed-profile-role">' + Object.entries(ROLE).map(([key, label]) => '<option value="' + key + '"' + (suggested === key ? " selected" : "") + '>' + label + '</option>').join("") + '</select></label><span></span>' +
+      '<label data-role="ingredient">Inclusión máxima %<input name="maxInclusionPct" type="number" min="0.0001" max="100" step="0.0001" value="' + escapeAttribute(row.max_inclusion_pct ?? "") + '" placeholder="Sin límite" /></label>' +
+      '<label class="check-option" data-role="ingredient"><input type="checkbox" name="requiresLot" value="1"' + (row.requires_lot ? " checked" : "") + ' /><span><strong>Exige lote al pesar</strong><small>No deja cerrar la bachada sin lote.</small></span></label>' +
+      '<label data-role="finished">Presentación<select name="presentation"><option value="">Sin definir</option><option value="meal"' + (row.presentation === "meal" ? " selected" : "") + '>Harina</option><option value="pellet"' + (row.presentation === "pellet" ? " selected" : "") + '>Pellet</option></select></label>' +
+      '<label data-role="finished">Empaque<select name="packaging" id="feed-profile-packaging"><option value="">Sin definir</option><option value="bag"' + (row.packaging === "bag" ? " selected" : "") + '>Bulto</option><option value="bulk"' + (row.packaging === "bulk" ? " selected" : "") + '>Granel</option></select></label>' +
+      '<label data-role="bag">Kg por bulto<input name="bagKg" type="number" min="0.001" step="0.001" value="' + escapeAttribute(row.bag_kg ?? "") + '" /></label>' +
+      '<label data-role="bag">Costal que consume<select name="bagItemId">' + bagOptions + '</select></label>' +
+      '<label data-role="finished">Especie<input name="species" maxlength="80" value="' + escapeAttribute(row.species || "") + '" placeholder="Bovino" /></label>' +
+      '<label data-role="finished">Etapa<input name="stage" maxlength="80" value="' + escapeAttribute(row.stage || "") + '" placeholder="Engorda" /></label></div>' +
+      '<label>Notas<input name="notes" maxlength="300" value="' + escapeAttribute(row.notes || "") + '" /></label>' +
+      '<p class="form-error hidden"></p><div class="modal-actions"><button type="button" class="button ghost" data-close-modal>Cancelar</button><button class="button primary" type="submit">Guardar perfil</button></div></form>';
+    const form = $("#feed-profile-form");
+    const sync = () => {
+      const role = form.elements.role.value, bag = role === "finished" && form.elements.packaging.value === "bag";
+      $$("[data-role]", form).forEach((field) => {
+        const kind = field.dataset.role;
+        field.classList.toggle("hidden", kind === "ingredient" ? !["ingredient", "premix"].includes(role) : kind === "finished" ? role !== "finished" : !bag);
+      });
+    };
+    form.addEventListener("change", sync); sync();
+    form.onsubmit = async (event) => {
+      event.preventDefault();
+      const box = $(".form-error", form), body = Object.fromEntries(new FormData(form));
+      body.requiresLot = form.elements.requiresLot.checked;
+      try {
+        const result = await api("/api/production/feed/profiles/" + itemId, { method: "PATCH", body });
+        entityDialog.close(); state.feedOptions = null;
+        toast("Perfil de " + result.folio + " guardado.");
+        await navigate("masters_hub");
+      } catch (error) { box.textContent = error.message; box.classList.remove("hidden"); }
+    };
     entityDialog.showModal();
   }
 
@@ -441,5 +538,5 @@ export function createProductionModule(context) {
   function signed(value) { const n = Number(value || 0); return (n > 0 ? "+" : "") + inventoryNumber(Math.round(n * 100) / 100); }
   function packagingText(row) { return row.packaging === "bag" ? inventoryNumber(row.bag_count) + ' × ' + inventoryNumber(row.bag_kg) + ' kg' : PACKAGING.bulk; }
 
-  return { render, views: Object.keys(VIEWS) };
+  return { render, renderProfilesMaster, views: Object.keys(VIEWS) };
 }

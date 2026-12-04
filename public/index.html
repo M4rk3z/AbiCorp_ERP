@@ -81,8 +81,16 @@
         <nav id="main-nav" aria-label="Navegación principal">
           <button class="nav-item nav-direct active" data-view="dashboard" data-permission="dashboard.view"><span class="nav-icon">⌂</span>Dashboards</button>
           <button class="nav-item nav-direct" data-view="sales_control" data-permission="sales.view"><span class="nav-icon">↗</span>Ventas</button>
-          <button class="nav-item nav-direct" data-view="production_control" data-permission="production.view"><span class="nav-icon">⚒</span>Producción</button>
-          <button class="nav-item nav-direct" data-view="production_feed" data-permission="production.view"><span class="nav-icon">◫</span>Planta forrajera</button>
+          <section class="nav-group nav-group-hr nav-group-production" data-nav-group>
+            <button class="nav-group-toggle nav-module-toggle" type="button" aria-expanded="false"><span class="nav-module-label"><span class="nav-icon" aria-hidden="true">⚒</span><span>Producción</span></span><span class="nav-chevron" aria-hidden="true">⌄</span></button>
+            <div class="nav-group-items">
+              <button class="nav-item" data-view="production_control" data-permission="production.view"><span class="nav-icon">⚒</span>Órdenes y control</button>
+              <button class="nav-item" data-view="production_feed" data-permission="production.view"><span class="nav-icon">◫</span>Tablero de planta</button>
+              <button class="nav-item" data-view="production_feed_formulas" data-permission="production.view"><span class="nav-icon">%</span>Fórmulas</button>
+              <button class="nav-item" data-view="production_feed_plant" data-permission="production.view"><span class="nav-icon">▥</span>Bachadas</button>
+              <button class="nav-item" data-view="production_feed_lots" data-permission="production.view"><span class="nav-icon">▣</span>Lotes de alimento</button>
+            </div>
+          </section>
           <button class="nav-item nav-direct" data-view="inventory_stock" data-permission="inventory.view"><span class="nav-icon">▤</span>Almacén</button>
           <button class="nav-item nav-direct" data-view="purchases_control" data-permission="purchases.view"><span class="nav-icon">↘</span>Compras</button>
           <button class="nav-item nav-direct" data-view="quality_control" data-permission="quality.view"><span class="nav-icon">✓</span>Calidad</button>

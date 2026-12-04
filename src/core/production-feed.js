@@ -1,6 +1,7 @@
 // Producción forrajera (alimento balanceado). Se apoya en production.js e inventory.js sin modificarlos.
 import * as production from "./production.js";
 import * as inventory from "./inventory.js";
+import { getProfile, INGREDIENT_ROLES, PRODUCT_ROLES } from "./production-profiles.js";
 
 const { ProductionError } = production;
 const PRESENTATIONS = ["meal", "pellet"];
@@ -8,12 +9,18 @@ const SUM_TOLERANCE = 0.0001;
 
 export function options(db) {
   return {
-    products: db.prepare(`SELECT i.id, i.sku, i.name, i.standard_cost, u.symbol AS unit_symbol
-      FROM items i JOIN units_of_measure u ON u.id = i.unit_id
-      WHERE i.is_active = 1 AND i.production_enabled = 1 AND LOWER(u.symbol) = 'kg' ORDER BY i.name`).all(),
-    ingredients: db.prepare(`SELECT i.id, i.sku, i.name, i.item_type, i.standard_cost, u.symbol AS unit_symbol
-      FROM items i JOIN units_of_measure u ON u.id = i.unit_id
-      WHERE i.is_active = 1 AND i.inventory_tracked = 1 AND LOWER(u.symbol) = 'kg' ORDER BY i.name`).all(),
+    // Con perfil, cada lista solo ofrece el papel que corresponde; sin perfil se aplica la regla general.
+    products: db.prepare(`SELECT i.id, i.sku, i.name, i.standard_cost, u.symbol AS unit_symbol, p.role, p.presentation, p.packaging,
+        p.bag_kg, p.species, p.stage, p.bag_item_id, bag.sku AS bag_sku, bag.name AS bag_name
+      FROM items i JOIN units_of_measure u ON u.id = i.unit_id LEFT JOIN production_item_profiles p ON p.item_id = i.id
+        LEFT JOIN items bag ON bag.id = p.bag_item_id
+      WHERE i.is_active = 1 AND i.production_enabled = 1 AND LOWER(u.symbol) = 'kg'
+        AND (p.role IS NULL OR p.role IN ('finished', 'premix')) ORDER BY i.name`).all(),
+    ingredients: db.prepare(`SELECT i.id, i.sku, i.name, i.item_type, i.standard_cost, u.symbol AS unit_symbol, p.role, p.requires_lot,
+        p.max_inclusion_pct
+      FROM items i JOIN units_of_measure u ON u.id = i.unit_id LEFT JOIN production_item_profiles p ON p.item_id = i.id
+      WHERE i.is_active = 1 AND i.inventory_tracked = 1 AND LOWER(u.symbol) = 'kg' AND i.item_type NOT IN ('tool', 'service', 'asset')
+        AND (p.role IS NULL OR p.role IN ('ingredient', 'premix')) ORDER BY i.name`).all(),
     routes: db.prepare(`SELECT r.id, r.folio, r.product_id, r.version FROM production_routes r
       WHERE r.status = 'active' ORDER BY r.id DESC`).all(),
     activeFormulas: db.prepare(`SELECT f.id, f.folio, f.code, f.version, f.name, f.product_id, f.presentation, i.sku, i.name AS product_name
@@ -193,7 +200,10 @@ export function lotDetail(db, id) {
     LEFT JOIN inventory_lots lot ON lot.id = wg.lot_id
     WHERE b.order_id = ? AND wg.inventory_movement_id IS NOT NULL
     GROUP BY wg.item_id, i.sku, i.name, wg.lot_id, lot.lot_number ORDER BY i.name, lot.lot_number`).all(lot.order_id);
-  return { lot, ingredients, totals: orderTotals(db, lot.order_id) };
+  const packaging = db.prepare(`SELECT pk.item_id, i.sku, i.name AS item_name, pk.quantity, mv.folio AS movement_folio
+    FROM feed_lot_packaging pk JOIN items i ON i.id = pk.item_id LEFT JOIN inventory_movements mv ON mv.id = pk.inventory_movement_id
+    WHERE pk.lot_detail_id = ? ORDER BY pk.id`).all(lot.id);
+  return { lot, ingredients, packaging, totals: orderTotals(db, lot.order_id) };
 }
 
 export function registerFinishedLot(db, orderId, body, userId) {
@@ -206,14 +216,15 @@ export function registerFinishedLot(db, orderId, body, userId) {
   const product = db.prepare("SELECT id, standard_cost, inventory_tracked FROM items WHERE id = ?").get(order.item_id);
   if (!product.inventory_tracked) throw new ProductionError(400, "El producto no controla inventario.");
   const formula = db.prepare("SELECT * FROM feed_formulas WHERE id = ?").get(feedOrder.formula_id);
+  const profile = getProfile(db, order.item_id);
 
-  const packaging = String(body.packaging || "");
+  const packaging = String(body.packaging || profile?.packaging || "");
   if (!PACKAGINGS.includes(packaging)) throw new ProductionError(400, "Elige el empaque: granel o bulto.");
   const presentation = body.presentation == null || body.presentation === "" ? formula.presentation : String(body.presentation);
   if (!PRESENTATIONS.includes(presentation)) throw new ProductionError(400, "Elige la presentación: harina o pellet.");
   let bagKg = null, bagCount = null, totalKg;
   if (packaging === "bag") {
-    bagKg = positiveKg(body.bagKg, "El peso por bulto");
+    bagKg = positiveKg(body.bagKg == null || body.bagKg === "" ? profile?.bag_kg : body.bagKg, "El peso por bulto");
     bagCount = Number(body.bagCount);
     if (!Number.isInteger(bagCount) || bagCount < 1) throw new ProductionError(400, "El número de bultos debe ser un entero mayor que cero.");
     totalKg = kg(bagKg * bagCount);
@@ -236,6 +247,7 @@ export function registerFinishedLot(db, orderId, body, userId) {
     throw new ProductionError(400, "La ubicación no pertenece al almacén seleccionado o está inactiva.");
   const lotNumber = (text(body.lotNumber, 80) || suggestLotNumber(db, order.item_id, formula.code)).toUpperCase();
   const shrinkKg = kg(totals.consumedKg - totals.receivedKg - totalKg);
+  const bagSource = packaging === "bag" && profile?.bag_item_id ? findBagStock(db, profile.bag_item_id, order.warehouse_id, bagCount) : null;
 
   // report y createLot no abren transacción propia: el detalle, el avance y el lote quedan juntos o no queda nada.
   const detailId = transaction(db, () => {
@@ -251,6 +263,15 @@ export function registerFinishedLot(db, orderId, body, userId) {
       notes: `${order.folio} · ${formula.code} v${formula.version} · ${packaging === "bag" ? `${bagCount} bultos de ${bagKg} kg` : "granel"}`,
     });
     db.prepare("UPDATE feed_lot_details SET lot_id = ? WHERE id = ?").run(lot.id, id);
+    if (bagSource) {
+      // El costal sale en la misma transacción que el lote: si falla, no queda ni el lote ni la salida.
+      const movement = inventory.postExitWithinTransaction(db, {
+        itemId: profile.bag_item_id, quantity: bagCount, fromWarehouseId: order.warehouse_id, fromLocationId: bagSource.location_id,
+        lotId: bagSource.lot_id, reason: `Empaque del lote ${lotNumber}`, reference: order.folio,
+      }, userId);
+      db.prepare(`INSERT INTO feed_lot_packaging (lot_detail_id, item_id, quantity, warehouse_id, inventory_movement_id)
+        VALUES (?, ?, ?, ?, ?)`).run(id, profile.bag_item_id, bagCount, order.warehouse_id, movement.id);
+    }
     return id;
   });
   return receiveLot(db, detailId, userId);
@@ -273,6 +294,19 @@ function receiveLot(db, detailId, userId) {
   }, userId);
   db.prepare("UPDATE feed_lot_details SET inventory_movement_id = ?, status = 'received' WHERE id = ?").run(result.movement.id, detail.id);
   return { id: detail.id, folio: detail.lot_number, lotId: detail.lot_id, totalKg: Number(detail.total_kg), shrinkKg: Number(detail.shrink_kg), status: "received" };
+}
+
+// Busca una sola existencia (ubicación y lote) que alcance para los costales; avisa cuánto hay si no alcanza.
+function findBagStock(db, itemId, warehouseId, quantity) {
+  const rows = db.prepare(`SELECT b.location_id, b.lot_id, b.quantity - b.reserved_quantity AS available, i.sku
+    FROM inventory_balances b JOIN items i ON i.id = b.item_id
+    WHERE b.item_id = ? AND b.warehouse_id = ? AND b.quantity - b.reserved_quantity > 0
+    ORDER BY b.quantity - b.reserved_quantity DESC`).all(itemId, warehouseId);
+  const source = rows.find((row) => Number(row.available) + 1e-9 >= quantity);
+  if (source) return source;
+  const sku = rows[0]?.sku ?? db.prepare("SELECT sku FROM items WHERE id = ?").get(itemId)?.sku;
+  const total = rows.reduce((sum, row) => sum + Number(row.available), 0);
+  throw new ProductionError(409, `No hay costales suficientes de ${sku} en el almacén de la orden: se necesitan ${quantity} y hay ${kg(total)}${rows.length > 1 ? " repartidos en varias ubicaciones o lotes" : ""}. No se registró nada.`);
 }
 
 function orderTotals(db, orderId) {
@@ -420,6 +454,8 @@ export function closeBatch(db, batchId, userId) {
   const unexplained = weighings.filter((row) => row.out_of_tolerance && !row.note).map((row) => row.sku);
   if (unexplained.length) throw new ProductionError(409, `Agrega una nota a los pesajes fuera de tolerancia: ${unexplained.join(", ")}.`);
   const pending = weighings.filter((row) => !row.inventory_movement_id && Number(row.actual_kg) > 0);
+  const withoutLot = pending.filter((row) => !row.lot_id && getProfile(db, row.item_id)?.requires_lot).map((row) => row.sku);
+  if (withoutLot.length) throw new ProductionError(409, `Elige el lote de: ${withoutLot.join(", ")}. Su perfil exige trazabilidad por lote.`);
   prevalidateConsumption(db, pending);
 
   if (batch.status !== "posting") db.prepare("UPDATE feed_batches SET status = 'posting' WHERE id = ?").run(batch.id);
@@ -707,7 +743,11 @@ function cleanLines(db, rows, productId) {
   })) : [];
   if (!lines.length) throw new ProductionError(400, "Agrega al menos un ingrediente a la fórmula.");
   if (new Set(lines.map((line) => line.itemId)).size !== lines.length) throw new ProductionError(400, "No repitas ingredientes en la misma fórmula.");
-  for (const line of lines) validateIngredient(db, line.itemId, productId);
+  for (const line of lines) {
+    const { sku, profile } = validateIngredient(db, line.itemId, productId);
+    if (profile?.max_inclusion_pct != null && line.inclusionPct > Number(profile.max_inclusion_pct) + SUM_TOLERANCE)
+      throw new ProductionError(400, `${sku} admite como máximo ${Number(profile.max_inclusion_pct)}% de inclusión.`);
+  }
   const total = lines.reduce((sum, line) => sum + line.inclusionPct, 0);
   if (total > 100 + SUM_TOLERANCE) throw new ProductionError(400, `La suma de inclusiones no puede pasar de 100%. Hoy suma ${round(total)}%.`);
   return lines;
@@ -718,14 +758,22 @@ function validateFeedProduct(db, productId) {
     WHERE i.id = ? AND i.is_active = 1 AND i.production_enabled = 1`).get(productId);
   if (!product) throw new ProductionError(400, "El producto no existe o no está habilitado para producción.");
   if (String(product.symbol || "").toLowerCase() !== "kg") throw new ProductionError(400, "El producto debe manejarse en kilogramos (kg).");
+  const profile = getProfile(db, productId);
+  if (profile && !PRODUCT_ROLES.includes(profile.role))
+    throw new ProductionError(400, "El artículo no tiene perfil de producto terminado ni de premezcla. Revísalo en Datos maestros → Producción.");
 }
 
 function validateIngredient(db, itemId, productId) {
   if (itemId === productId) throw new ProductionError(400, "El producto no puede ser ingrediente de sí mismo.");
-  const item = db.prepare(`SELECT i.sku, u.symbol FROM items i LEFT JOIN units_of_measure u ON u.id = i.unit_id
+  const item = db.prepare(`SELECT i.sku, i.item_type, u.symbol FROM items i LEFT JOIN units_of_measure u ON u.id = i.unit_id
     WHERE i.id = ? AND i.is_active = 1 AND i.inventory_tracked = 1`).get(itemId);
   if (!item) throw new ProductionError(400, "Un ingrediente no existe, está inactivo o no controla inventario.");
+  if (["tool", "service", "asset"].includes(item.item_type)) throw new ProductionError(400, `${item.sku} no es un material: herramientas, servicios y activos no van en una fórmula.`);
   if (String(item.symbol || "").toLowerCase() !== "kg") throw new ProductionError(400, `El ingrediente ${item.sku} debe manejarse en kilogramos (kg).`);
+  const profile = getProfile(db, itemId);
+  if (profile && !INGREDIENT_ROLES.includes(profile.role))
+    throw new ProductionError(400, `${item.sku} no tiene perfil de ingrediente ni de premezcla. Revísalo en Datos maestros → Producción.`);
+  return { sku: item.sku, profile };
 }
 
 function getFormula(db, id) {

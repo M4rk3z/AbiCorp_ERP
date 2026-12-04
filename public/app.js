@@ -1024,6 +1024,7 @@ async function renderMasterHub() {
   const canViewMaintenance = hasModuleAccess("maintenance") && hasPermission("maintenance.view");
   const sections = [...(canViewStructure ? ["organization_structure"] : []), ...types,
     ...(canViewMaintenance ? ["maintenance_program"] : [])];
+  if (hasModuleAccess("production") && hasPermission("production.view")) sections.push("production_profiles");
   if (!sections.length) {
     if (!renderIsCurrent(token)) return;
     pageContent.innerHTML = `<section class="master-hub-topbar"><div><span class="eyebrow">INFORMACIÓN BASE DEL ERP</span><h2>Datos maestros</h2><p>Los catálogos se muestran según los módulos habilitados para esta empresa.</p></div></section>${emptyMarkup("Sin catálogos operativos", "Activa un módulo comercial, industrial o administrativo desde el Centro de Gestión.")}`;
@@ -1036,10 +1037,12 @@ async function renderMasterHub() {
   types.forEach((type, index) => state.masterRecords[type] = type === "areas" ? responses[index + 1].areas : responses[index + 1].records);
   const structureControl = canViewStructure ? responses[types.length + 1] : null;
   const maintenanceControl = canViewMaintenance ? responses[responses.length - 1] : null;
+  if (sections.includes("production_profiles")) { state.productionProfiles = await api("/api/production/feed/profiles", { cache: false }).catch(() => null); if (!renderIsCurrent(token)) return; }
   const type = sections.includes(state.masterHubSection) ? state.masterHubSection : sections[0];
   state.masterHubSection = type;
   if (type === "organization_structure") return renderOrganizationStructureMaster(sections, structureControl, maintenanceControl);
   if (type === "maintenance_program") return renderMaintenanceProgramMaster(sections, maintenanceControl, structureControl);
+  if (type === "production_profiles") return renderProductionProfilesMaster(sections, structureControl, maintenanceControl);
   const config = masterHubConfig[type], definition = masterUi[type], records = state.masterRecords[type];
   const filter = state.masterFilter[type] ?? "all";
   const visible = filter === "all" || !definition.category ? records : records.filter((record) => record[definition.category] === filter);
@@ -1090,6 +1093,7 @@ async function renderMasterHub() {
 }
 
 function masterDomainCard(type, records, active) {
+  if (type === "production_profiles") return productionProfilesDomainCard(active);
   const config = masterHubConfig[type], enabled = records.filter((record) => masterRecordInfo(type, record).active).length;
   return `<button class="master-domain ${config.tone} ${active ? "active" : ""}" data-master-hub-section="${type}"><span class="master-domain-icon">${config.symbol}<i></i></span><span><strong>${escapeHtml(config.label)}</strong><small>${escapeHtml(config.description)}</small></span><b>${records.length}</b><em>${enabled} activos</em></button>`;
 }
@@ -4462,7 +4466,7 @@ let productionUiModulePromise = null;
 
 async function loadProductionUiModule() {
   if (!productionUiModulePromise) {
-    productionUiModulePromise = import("./modules/production.js?v=20261203-03")
+    productionUiModulePromise = import("./modules/production.js?v=20261203-04")
       .then(({ createProductionModule }) => createProductionModule({ $, $$, state, api, hasPermission, pageContent, entityDialog, confirmAction, beginPageRender, renderIsCurrent, navigate, escapeHtml, escapeAttribute, toast, formatDate, inventoryNumber, money, emptyMarkup, metricCard, productionStatusBadge, productionFactoryScene }))
       .catch((error) => { productionUiModulePromise = null; throw error; });
   }
@@ -4472,6 +4476,20 @@ async function loadProductionUiModule() {
 async function renderProductionFeed(view) {
   const module = await loadProductionUiModule();
   return module.render(view);
+}
+
+// Datos maestros · Producción: perfiles de artículos para la planta (public/modules/production.js).
+masterHubConfig.production_profiles = { label: "Producción", singular: "perfil", symbol: "%", description: "Ingredientes, terminados y empaques", tone: "lime" };
+
+function productionProfilesDomainCard(active) {
+  const config = masterHubConfig.production_profiles, summary = state.productionProfiles?.summary;
+  return `<button class="master-domain ${config.tone} ${active ? "active" : ""}" data-master-hub-section="production_profiles"><span class="master-domain-icon">${config.symbol}<i></i></span><span><strong>${config.label}</strong><small>${config.description}</small></span><b>${summary ? summary.total - summary.withoutProfile : "—"}</b><em>${summary ? summary.withoutProfile + " sin perfil" : "Perfiles"}</em></button>`;
+}
+
+async function renderProductionProfilesMaster(sections, structureControl, maintenanceControl) {
+  const switcher = `<section class="master-domain-switcher" aria-label="Tipo de dato">${sections.map((key) => key === "organization_structure" ? organizationStructureDomainCard(structureControl, false) : key === "maintenance_program" ? maintenanceProgramDomainCard(maintenanceControl, false) : masterDomainCard(key, state.masterRecords[key], key === "production_profiles")).join("")}</section>`;
+  const module = await loadProductionUiModule();
+  return module.renderProfilesMaster(switcher);
 }
 
 function workforceStatus(status) {

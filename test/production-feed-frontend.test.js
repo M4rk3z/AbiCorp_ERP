@@ -34,12 +34,22 @@ const plant = {
   suggestedLotNumber: "261203-ENG01-02",
 };
 
+const profiles = {
+  records: [
+    { item_id: 21, sku: "MP-1", name: hostile, item_type: "raw_material", unit_symbol: "kg", role: "ingredient", requires_lot: 1, max_inclusion_pct: 80, ingredient_in: 2, product_of: 0 },
+    { item_id: 22, sku: "PT-1", name: "Engorda pellet", item_type: "finished", unit_symbol: "kg", role: "finished", presentation: "pellet", packaging: "bag", bag_kg: 40, bag_sku: "CON-1", species: "Bovino", stage: "Engorda", ingredient_in: 0, product_of: 1 },
+    { item_id: 23, sku: "CON-9", name: "Etiqueta", item_type: "consumable", unit_symbol: "pza", role: null, ingredient_in: 0, product_of: 0 },
+  ],
+  packagingItems: [],
+  summary: { total: 3, ingredient: 1, premix: 0, finished: 1, packaging: 0, withoutProfile: 1 },
+};
+
 function createModule(permissions = []) {
   const pageContent = { innerHTML: "", onclick: null };
   const state = { feedOrderId: 7, currentView: "production_feed", user: { permissions } };
   const module = createProductionModule({
     $: () => null, $$: () => [], state, pageContent,
-    api: async (path) => (path.startsWith("/api/production/feed/orders/") ? plant : control),
+    api: async (path) => (path.startsWith("/api/production/feed/orders/") ? plant : path === "/api/production/feed/profiles" ? profiles : control),
     hasPermission: (code) => permissions.includes(code),
     entityDialog: { open: false, showModal() {}, close() {} },
     confirmAction: async () => true, beginPageRender: () => 1, renderIsCurrent: () => true, navigate: async () => {},
@@ -100,9 +110,13 @@ test("sin permisos de gestión no se ofrecen acciones de escritura", async () =>
   assert.doesNotMatch(pageContent.innerHTML, /data-feed-batch-start|data-feed-lot-new|data-feed-order-action/);
 });
 
-test("Planta forrajera se engancha sin modificar las vistas existentes", () => {
-  assert.match(html, /class="nav-item nav-direct" data-view="production_feed" data-permission="production.view"/);
-  assert.ok(html.indexOf('data-view="production_feed"') > html.indexOf('data-view="production_control"'));
+test("Producción es un grupo del menú con la planta adentro", () => {
+  const group = html.match(/<section class="nav-group[^"]*nav-group-production"[^]*?<\/section>/)?.[0] ?? "";
+  assert.match(group, /<span>Producción<\/span>/);
+  for (const view of ["production_control", "production_feed", "production_feed_formulas", "production_feed_plant", "production_feed_lots"]) {
+    assert.match(group, new RegExp(`class="nav-item" data-view="${view}" data-permission="production.view"`), view);
+  }
+  assert.doesNotMatch(html, /nav-direct" data-view="production_/);
   assert.match(appSource, /productionFeedViews\.forEach\(\(view\) => productionViews\.add\(view\)\)/);
   assert.match(appSource, /else if \(productionFeedViews\.has\(view\)\) await renderProductionFeed\(view\);\n\s+else if \(productionViews\.has\(view\)\) await renderProduction\(view\);/);
   assert.match(appSource, /import\("\.\/modules\/production\.js\?v=\d{8}-\d{2}"\)/);
@@ -116,4 +130,27 @@ test("los estilos de planta van en un bloque propio y solo usan variables existe
   const block = stylesSource.slice(start);
   assert.doesNotMatch(block, /#[0-9a-f]{3,8}\b|rgba?\(|font-family|box-shadow/i);
   assert.doesNotMatch(moduleSource, /style="(?!width:)/);
+});
+
+test("Datos maestros muestra los perfiles de producción y respeta permisos", async () => {
+  const manager = createModule(["production.view", "production.manage"]);
+  await manager.module.renderProfilesMaster('<section class="master-domain-switcher"></section>');
+  const page = manager.pageContent.innerHTML;
+  assert.match(page, /Perfiles de producción/);
+  assert.match(page, /class="master-filters"/);
+  assert.match(page, /data-profile-filter="none"/);
+  assert.match(page, /Exige lote · Máx\. 80%/);
+  assert.match(page, /Bulto 40 kg · CON-1/);
+  assert.match(page, /badge warn">● Sin perfil/);
+  assert.match(page, /data-profile-edit="23"[^>]*>Asignar/);
+  assert.equal(page.includes(hostile), false);
+  const viewer = createModule(["production.view"]);
+  await viewer.module.renderProfilesMaster("");
+  assert.doesNotMatch(viewer.pageContent.innerHTML, /data-profile-edit/);
+});
+
+test("la sección de perfiles se engancha en Datos maestros solo agregando líneas", () => {
+  assert.ok(appSource.includes('if (hasModuleAccess("production") && hasPermission("production.view")) sections.push("production_profiles");'));
+  assert.ok(appSource.includes('if (type === "production_profiles") return renderProductionProfilesMaster(sections, structureControl, maintenanceControl);'));
+  assert.match(appSource, /function masterDomainCard\(type, records, active\) \{\r?\n\s+if \(type === "production_profiles"\) return productionProfilesDomainCard\(active\);/);
 });

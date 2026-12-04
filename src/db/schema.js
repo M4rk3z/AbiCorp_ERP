@@ -2635,6 +2635,40 @@ export const migrations = [
       "CREATE INDEX IF NOT EXISTS idx_feed_lot_details_order ON feed_lot_details(order_id)",
     ],
   },
+  {
+    version: 45,
+    name: "production_item_profiles",
+    statements: [
+      `CREATE TABLE IF NOT EXISTS production_item_profiles (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        item_id INTEGER NOT NULL UNIQUE REFERENCES items(id) ON DELETE RESTRICT,
+        role TEXT NOT NULL CHECK (role IN ('ingredient', 'premix', 'finished', 'packaging')),
+        requires_lot INTEGER NOT NULL DEFAULT 0 CHECK (requires_lot IN (0, 1)),
+        max_inclusion_pct REAL CHECK (max_inclusion_pct IS NULL OR (max_inclusion_pct > 0 AND max_inclusion_pct <= 100)),
+        presentation TEXT CHECK (presentation IS NULL OR presentation IN ('meal', 'pellet')),
+        packaging TEXT CHECK (packaging IS NULL OR packaging IN ('bulk', 'bag')),
+        bag_kg REAL CHECK (bag_kg IS NULL OR bag_kg > 0),
+        bag_item_id INTEGER REFERENCES items(id) ON DELETE RESTRICT,
+        species TEXT NOT NULL DEFAULT '',
+        stage TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '',
+        updated_by INTEGER REFERENCES users(id) ON DELETE RESTRICT,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )`,
+      `CREATE TABLE IF NOT EXISTS feed_lot_packaging (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        lot_detail_id INTEGER NOT NULL REFERENCES feed_lot_details(id) ON DELETE RESTRICT,
+        item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE RESTRICT,
+        quantity REAL NOT NULL CHECK (quantity > 0),
+        warehouse_id INTEGER NOT NULL REFERENCES warehouses(id) ON DELETE RESTRICT,
+        inventory_movement_id INTEGER NOT NULL REFERENCES inventory_movements(id) ON DELETE RESTRICT,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )`,
+      "CREATE INDEX IF NOT EXISTS idx_production_item_profiles_role ON production_item_profiles(role)",
+      "CREATE INDEX IF NOT EXISTS idx_feed_lot_packaging_lot ON feed_lot_packaging(lot_detail_id)",
+    ],
+  },
 ];
 
 export const baseRoles = [
